@@ -1,0 +1,114 @@
+import "server-only";
+import { audit } from "@/lib/audit";
+import { db } from "@/lib/database/client";
+import { ForbiddenError, NotFoundError } from "@/lib/errors";
+import { contains, enumFilter, type ListParams } from "@/lib/list";
+import { assertCan, type Actor } from "@/lib/permissions/actor";
+import { studentScope } from "@/lib/permissions/scope";
+import { createInvitationRecord, deliverInvitation } from "@/modules/invitations/service";
+import { createUserWithRole } from "@/modules/users/service";
+import { RoleName, StudentStatus } from "@/generated/prisma/enums";
+import type { Prisma } from "@/generated/prisma/client";
+
+export type StudentProfileInput = {
+  dateOfBirth?: Date;
+  nationality?: string;
+  addressLine?: string;
+  city?: string;
+  postcode?: string;
+  country?: string;
+  institution?: string;
+  courseOfStudy?: string;
+  studentNumber?: string;
+  emergencyName?: string;
+  emergencyPhone?: string;
+  emergencyRelation?: string;
+};
+
+export async function listStudents(actor: Actor, params: ListParams) {
+  assertCan(actor, "students.read");
+  const status = enumFilter(params.filter("status"), StudentStatus);
+  const where: Prisma.StudentWhereInput = {
+    AND: [
+      studentScope(actor),
+      status ? { status } : {},
+      params.q
+        ? { OR: [{ user: { name: contains(params.q) } }, { user: { email: contains(params.q) } }, { institution: contains(params.q) }] }
+        : {},
+    ],
+  };
+  const [rows, total] = await Promise.all([
+    db.student.findMany({
+      where,
+      include: { user: { select: { name: true, email: true, phone: true } } },
+      orderBy: params.sort === "name" ? { user: { name: params.dir } } : { createdAt: params.dir },
+      skip: params.skip,
+      take: params.pageSize,
+    }),
+    db.student.count({ where }),
+  ]);
+  return { rows, total };
+}
+
+export async function getStudent(actor: Actor, id: string) {
+  assertCan(actor, "students.read");
+  const student = await db.student.findFirst({
+    where: { AND: [{ id }, studentScope(actor)] },
+    include: {
+      user: { select: { name: true, email: true, phone: true, whatsappOptIn: true } },
+      applications: { include: { property: { select: { name: true } } }, orderBy: { createdAt: "desc" } },
+      allocations: {
+        include: { bed: { include: { room: { include: { property: { select: { name: true } } } } } }, agreement: { include: { contracts: { orderBy: { createdAt: "desc" } } } } },
+        orderBy: { startDate: "desc" },
+      },
+      invoices: { orderBy: { dueDate: "desc" }, take: 12 },
+      payments: { orderBy: { paidAt: "desc" }, take: 12 },
+      documents: { where: { deletedAt: null }, orderBy: { createdAt: "desc" } },
+    },
+  });
+  if (!student) throw new NotFoundError();
+  return student;
+}
+
+export async function createStudent(actor: Actor, input: { name: string; email: string; phone?: string } & StudentProfileInput) {
+  assertCan(actor, "students.write");
+  const { name, email, phone, ...profile } = input;
+  const { student, invite } = await db.$transaction(async (tx) => {
+    const user = await createUserWithRole({ name, email, phone, role: RoleName.STUDENT }, tx);
+    const student = await tx.student.create({ data: { ...profile, userId: user.id } });
+    const invite = await createInvitationRecord(tx, { userId: user.id, email: user.email, role: RoleName.STUDENT, invitedById: actor.userId });
+    return { student, invite };
+  });
+  await audit(actor, { action: "student.created", entityType: "Student", entityId: student.id });
+  return { ...student, delivery: await deliverInvitation(invite.invitationId, invite.token) };
+}
+
+export async function updateStudent(actor: Actor, id: string, input: { name?: string; phone?: string; whatsappOptIn?: boolean } & StudentProfileInput) {
+  const isSelf = actor.studentId === id;
+  if (!isSelf) assertCan(actor, "students.write");
+  const student = await db.student.findFirst({ where: { AND: [{ id }, studentScope(actor)] } });
+  if (!student) throw isSelf ? new ForbiddenError() : new NotFoundError();
+  const { name, phone, whatsappOptIn, ...profile } = input;
+  await db.$transaction([
+    db.student.update({ where: { id }, data: profile }),
+    db.user.update({ where: { id: student.userId }, data: { name, phone, whatsappOptIn } }),
+  ]);
+  await audit(actor, { action: "student.updated", entityType: "Student", entityId: id });
+}
+
+export async function getOwnStudent(actor: Actor) {
+  if (!actor.studentId) throw new NotFoundError();
+  return db.student.findUniqueOrThrow({
+    where: { id: actor.studentId },
+    include: { user: { select: { name: true, email: true, phone: true, whatsappOptIn: true } } },
+  });
+}
+
+export async function studentOptions(actor: Actor) {
+  return db.student.findMany({
+    where: studentScope(actor),
+    select: { id: true, user: { select: { name: true, email: true } } },
+    orderBy: { user: { name: "asc" } },
+    take: 500,
+  });
+}

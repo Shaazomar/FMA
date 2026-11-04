@@ -1,0 +1,49 @@
+import { readFileSync } from "node:fs";
+import { expect, type Page } from "@playwright/test";
+import { E2E_ADMIN_CODE, E2E_SANDBOX } from "./constants";
+
+export const PASSWORD = "DemoPassword123!";
+
+let client = 0;
+
+export async function signIn(page: Page, email: string, password = PASSWORD) {
+  // The suite signs in more often than the per-IP limit allows one real client.
+  await page.context().setExtraHTTPHeaders({ "x-forwarded-for": `10.0.${Math.floor(++client / 250)}.${client % 250}` });
+  await page.goto("/login");
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.waitForURL((url) => !url.pathname.startsWith("/login"));
+  if (new URL(page.url()).pathname === "/admin-access") {
+    await page.getByLabel(/^Access code/).fill(E2E_ADMIN_CODE);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.waitForURL(/\/admin\/dashboard$/);
+  }
+}
+
+export async function signOut(page: Page) {
+  await page.context().clearCookies();
+}
+
+export function trackProblems(page: Page) {
+  const problems: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error" && !/favicon|Failed to load resource/.test(m.text())) problems.push(m.text());
+  });
+  page.on("pageerror", (e) => problems.push(e.message));
+  return problems;
+}
+
+export function lastToken(to: string) {
+  const lines = readFileSync(`${E2E_SANDBOX}/sandbox-mail.log`, "utf8").trim().split("\n").reverse();
+  for (const line of lines) {
+    const entry = JSON.parse(line);
+    if (entry.to === to && /token=/.test(entry.text ?? "")) return entry.text.match(/\/[\w-]+\?token=[\w-]+/)[0] as string;
+  }
+  throw new Error(`No token mail for ${to}`);
+}
+
+export const toast = (page: Page, text: string | RegExp) => expect(page.getByText(text).first()).toBeVisible();
+
+// A 1x1 PNG, for upload fields.
+export const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");

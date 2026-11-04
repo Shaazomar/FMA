@@ -1,0 +1,15 @@
+# Optional alternative to `npm run db:dev` for local PostgreSQL.
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: sams
+      POSTGRES_PASSWORD: sams
+      POSTGRES_DB: sams
+    ports:
+      - "54329:5432"
+    volumes:
+      - sams-data:/var/lib/postgresql/data
+
+volumes:
+  sams-data:

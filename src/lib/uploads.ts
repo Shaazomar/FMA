@@ -1,0 +1,32 @@
+import "server-only";
+import { randomUUID } from "node:crypto";
+import { sha256 } from "@/lib/auth/crypto";
+import { DomainError } from "@/lib/errors";
+import { getStorage, sniffFile } from "@/lib/integrations/storage";
+import { enforceRateLimit } from "@/lib/rate-limit";
+
+// Vercel caps request bodies at about 4.5 MB.
+export const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+export const DOCUMENT_TYPES = ["application/pdf", ...IMAGE_TYPES];
+
+export async function storeUpload(file: FormDataEntryValue | null, prefix: string, allowed: string[], userId: string) {
+  if (!(file instanceof File) || file.size === 0) throw new DomainError("Choose a file to upload.", { file: "Choose a file to upload." });
+  if (file.size > MAX_UPLOAD_BYTES) throw new DomainError("That file is larger than 4 MB.", { file: "Files must be 4 MB or smaller." });
+  await enforceRateLimit(`upload:${userId}`, 60, 3600);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const detected = sniffFile(bytes);
+  if (!detected || !allowed.includes(detected.type)) {
+    throw new DomainError("That file type is not allowed.", { file: `Allowed: ${allowed.map((t) => t.split("/")[1]).join(", ")}.` });
+  }
+  const storageKey = `${prefix}/${randomUUID()}.${detected.ext}`;
+  await getStorage().put(storageKey, bytes, detected.type);
+  return {
+    storageKey,
+    mimeType: detected.type,
+    fileName: file.name.slice(0, 200),
+    sizeBytes: file.size,
+    sha256: sha256(bytes),
+  };
+}

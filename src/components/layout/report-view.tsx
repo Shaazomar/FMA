@@ -1,0 +1,52 @@
+import { ReportBars } from "@/components/charts/charts";
+import { AutoSubmitSelect } from "@/components/forms/form";
+import { EmptyState, Kpi, KpiGrid, LinkButton, Panel } from "@/components/layout/page";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { addMonths, dateOnly, isoDate, startOfMonth, todayIn } from "@/lib/format";
+import type { ListParams } from "@/lib/list";
+import type { Actor } from "@/lib/permissions/actor";
+import { getSettings } from "@/lib/settings";
+import { propertyOptions } from "@/modules/properties/service";
+import { availableReports, runReport } from "@/modules/reports/service";
+
+export async function ReportView({ actor, list, basePath }: { actor: Actor; list: ListParams; basePath: string }) {
+  const reports = availableReports(actor);
+  const today = todayIn((await getSettings()).timeZone);
+  const key = reports.find((r) => r.key === list.filter("report"))?.key ?? reports[0]?.key;
+  const from = list.filter("from") ?? isoDate(addMonths(startOfMonth(today), -11));
+  const to = list.filter("to") ?? isoDate(today);
+  const propertyId = list.filter("property");
+  const [report, properties] = await Promise.all([runReport(actor, key, { from: dateOnly(from), to: dateOnly(to), propertyId }), propertyOptions(actor)]);
+  const query = new URLSearchParams({ from, to, ...(propertyId ? { property: propertyId } : {}) });
+  const inputClass = "h-9 w-auto bg-card";
+  return (
+    <>
+      <form action={basePath} className="mb-4 flex flex-wrap items-center gap-2">
+        <select name="report" defaultValue={key} aria-label="Report" className="h-9 rounded-lg border border-input bg-card px-2.5 text-sm">
+          {reports.map((r) => <option key={r.key} value={r.key}>{r.title}</option>)}
+        </select>
+        <Input type="date" name="from" defaultValue={from} aria-label="From" className={inputClass} />
+        <Input type="date" name="to" defaultValue={to} aria-label="To" className={inputClass} />
+        <AutoSubmitSelect name="property" label="Property" value={propertyId} options={properties.map((p) => ({ value: p.id, label: p.name }))} />
+        <Button type="submit" size="lg" variant="outline">Run report</Button>
+        <span className="ml-auto flex gap-2">
+          <LinkButton variant="outline" download href={`/api/reports/${key}?${query}&format=csv`}>Export CSV</LinkButton>
+          <LinkButton variant="outline" download href={`/api/reports/${key}?${query}&format=pdf`}>Export PDF</LinkButton>
+        </span>
+      </form>
+      <KpiGrid>{report.summary.map((s) => <Kpi key={s.label} label={s.label} value={s.value} />)}</KpiGrid>
+      {report.chart && report.chart.length > 0 && <Panel title={report.title} className="mb-4"><ReportBars data={report.chart} /></Panel>}
+      <Panel flush title="Data">
+        {report.rows.length === 0 ? <EmptyState title="No data for these filters" /> : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead><tr className="border-b border-border bg-muted/40 text-left text-xs text-muted-foreground">{report.columns.map((c) => <th key={c.key} scope="col" className={`px-4 py-2 font-medium ${c.align === "right" ? "text-right" : ""}`}>{c.label}</th>)}</tr></thead>
+              <tbody>{report.rows.map((row, i) => <tr key={i} className="border-b border-border last:border-0">{report.columns.map((c) => <td key={c.key} className={`px-4 py-2.5 ${c.align === "right" ? "tabular text-right" : ""}`}>{row[c.key]}</td>)}</tr>)}</tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+    </>
+  );
+}

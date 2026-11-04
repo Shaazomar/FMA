@@ -1,0 +1,70 @@
+"use server";
+import { z } from "zod";
+import { action } from "@/lib/forms/action";
+import { email, id, integer, optionalText, stringList, text } from "@/lib/forms/fields";
+import { getSettings, saveSettings } from "@/lib/settings";
+import { audit } from "@/lib/audit";
+import { RoleName } from "@/generated/prisma/enums";
+import { deliveryMessage } from "@/modules/invitations/service";
+import * as service from "./service";
+
+export const createUser = action({ schema: z.object({ name: text(120), email, phone: optionalText(40), role: z.enum(RoleName) }), permission: "users.manage" }, async (input, actor) => {
+  const { delivery } = await service.createUser(actor, input);
+  return deliveryMessage(delivery);
+});
+
+export const setActive = action({ schema: z.object({ id, active: z.enum(["true", "false"]) }), permission: "users.manage" }, async (input, actor) => {
+  await service.setUserActive(actor, input.id, input.active === "true");
+  return "User updated.";
+});
+
+export const setRole = action({ schema: z.object({ id, role: z.enum(RoleName) }), permission: "users.manage" }, async (input, actor) => {
+  await service.setUserRole(actor, input.id, input.role);
+  return "Role changed. The user must sign in again.";
+});
+
+export const revokeSessions = action({ schema: z.object({ id }), permission: "users.manage" }, async (input, actor) => {
+  const count = await service.revokeSessions(actor, input.id);
+  return count === 0 ? "That user had no active sessions." : `Signed out of ${count} ${count === 1 ? "session" : "sessions"}.`;
+});
+
+export const setProperties = action({ schema: z.object({ id, properties: stringList }), permission: "users.manage" }, async (input, actor) => {
+  await service.setStaffProperties(actor, input.id, input.properties);
+  return "Assignments saved.";
+});
+
+export const setPermissions = action({ schema: z.object({ role: z.enum(RoleName), permissions: stringList }), permission: "roles.manage" }, async (input, actor) => {
+  await service.setRolePermissions(actor, input.role, input.permissions);
+  return "Permissions saved.";
+});
+
+export const updateSettings = action(
+  {
+    schema: z.object({
+      organizationName: text(120),
+      currency: z.string().regex(/^[A-Z]{3}$/, "Use a 3-letter currency code."),
+      timeZone: text(60).refine((tz) => Intl.supportedValuesOf("timeZone").includes(tz) || tz === "UTC", "Enter a valid IANA time zone."),
+      rentDueDay: integer(1, 28),
+      invoiceLeadDays: integer(0, 28),
+      contractExpiryDays: integer(1, 90),
+      invitationExpiryDays: integer(1, 30),
+      reminderDays: text(60).transform((v, ctx) => {
+        const days = v.split(",").map((d) => Number(d.trim()));
+        if (days.some((d) => !Number.isInteger(d) || d < 0)) {
+          ctx.addIssue({ code: "custom", message: "Use whole days separated by commas." });
+          return z.NEVER;
+        }
+        return days;
+      }),
+      cleaningChecklist: text(2000).transform((v) => v.split("\n").map((l) => l.trim()).filter(Boolean)),
+      agreementTerms: text(20000),
+    }),
+    permission: "settings.manage",
+  },
+  async (input, actor) => {
+    await getSettings();
+    await saveSettings(input);
+    await audit(actor, { action: "settings.updated", entityType: "SystemSetting" });
+    return "Settings saved.";
+  },
+);

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blocks a commit that would include a credential. Enable once per clone:
+#   git config core.hooksPath .githooks
+exec npm run -s check:secrets
