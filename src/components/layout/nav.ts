@@ -1,56 +1,50 @@
 import {
-  BarChart3, Bell, BedDouble, Building2, ClipboardList, CreditCard, DoorOpen, FileSignature, FileText, FolderOpen, History, Home, KeyRound, LayoutDashboard, ListChecks, Search, Settings, Sparkles, UserRound, Users, Wrench, type LucideIcon,
+  BarChart3,
+  BedDouble,
+  Building2,
+  ClipboardCheck,
+  ClipboardList,
+  CreditCard,
+  FileSignature,
+  Home,
+  KeyRound,
+  LayoutDashboard,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Users,
+  Wrench,
+  type LucideIcon,
 } from "lucide-react";
 import type { RoleName } from "@/generated/prisma/enums";
+import type { Permission } from "@/lib/permissions/matrix";
 
-export type NavItem = { label: string; href: string; icon: LucideIcon };
+export type NavItem = { label: string; href: string; icon: LucideIcon; permission?: Permission };
 
-const backOffice = (area: string, admin: boolean): NavItem[] => [
-  { label: "Dashboard", href: `/${area}/dashboard`, icon: LayoutDashboard },
-  { label: "Students", href: `/${area}/students`, icon: Users },
-  { label: "Applications", href: `/${area}/applications`, icon: ClipboardList },
-  { label: "Properties", href: `/${area}/properties`, icon: Building2 },
-  { label: "Rooms", href: `/${area}/rooms`, icon: DoorOpen },
-  { label: "Landlords", href: `/${area}/landlords`, icon: KeyRound },
-  { label: "Allocations", href: `/${area}/allocations`, icon: BedDouble },
-  { label: "Contracts", href: `/${area}/contracts`, icon: FileSignature },
-  { label: "Rent & Payments", href: `/${area}/rent`, icon: CreditCard },
-  { label: "Cleaning", href: `/${area}/cleaning`, icon: Sparkles },
-  { label: "Maintenance", href: `/${area}/maintenance`, icon: Wrench },
-  { label: "Documents", href: `/${area}/documents`, icon: FolderOpen },
-  { label: "Reports", href: `/${area}/reports`, icon: BarChart3 },
-  { label: "Notifications", href: `/${area}/notifications`, icon: Bell },
-  ...(admin ? [{ label: "Settings", href: "/admin/settings", icon: Settings }] : []),
-];
-
-export const NAV: Record<RoleName, NavItem[]> = {
-  ADMIN: backOffice("admin", true),
-  STAFF: backOffice("staff", false),
-  LANDLORD: [
-    { label: "Dashboard", href: "/landlord/dashboard", icon: LayoutDashboard },
-    { label: "Properties", href: "/landlord/properties", icon: Building2 },
-    { label: "Agreements", href: "/landlord/agreements", icon: FileSignature },
-    { label: "Financials", href: "/landlord/finance", icon: BarChart3 },
-    { label: "Maintenance", href: "/landlord/maintenance", icon: Wrench },
-    { label: "Documents", href: "/landlord/documents", icon: FolderOpen },
-    { label: "Notifications", href: "/landlord/notifications", icon: Bell },
-  ],
-  STUDENT: [
-    { label: "Dashboard", href: "/student/dashboard", icon: LayoutDashboard },
-    { label: "Find accommodation", href: "/student/accommodation", icon: Search },
-    { label: "Applications", href: "/student/applications", icon: ClipboardList },
-    { label: "My agreement", href: "/student/agreement", icon: FileSignature },
-    { label: "Payments", href: "/student/payments", icon: CreditCard },
-    { label: "Maintenance", href: "/student/maintenance", icon: Wrench },
-    { label: "Documents", href: "/student/documents", icon: FileText },
-    { label: "Notifications", href: "/student/notifications", icon: Bell },
-    { label: "Profile", href: "/student/profile", icon: UserRound },
-  ],
-  CLEANER: [
-    { label: "My tasks", href: "/cleaner/tasks", icon: ListChecks },
-    { label: "History", href: "/cleaner/history", icon: History },
-    { label: "Notifications", href: "/cleaner/notifications", icon: Bell },
-  ],
-};
+// Exact 14-item navigation specified in PDF Section 16.
+export function backOfficeNav(role: RoleName): NavItem[] {
+  const area = role === "ADMIN" ? "admin" : "manager";
+  const items: NavItem[] = [
+    { label: "Dashboard", href: `/${area}/dashboard`, icon: LayoutDashboard },
+    { label: "Applications", href: `/${area}/applications`, icon: ClipboardList, permission: "applications.read" },
+    { label: "Students", href: `/${area}/students`, icon: Users, permission: "students.read" },
+    { label: "Properties", href: `/${area}/properties`, icon: Building2, permission: "properties.read" },
+    { label: "Rooms & Beds", href: `/${area}/rooms`, icon: BedDouble, permission: "properties.read" },
+    { label: "Landlords", href: `/${area}/landlords`, icon: KeyRound, permission: "landlords.read" },
+    { label: "Rent & Payments", href: `/${area}/rent`, icon: CreditCard, permission: "rent.read" },
+    { label: "Cleaning", href: `/${area}/cleaning`, icon: Sparkles, permission: "cleaning.read" },
+    { label: "Maintenance", href: `/${area}/maintenance`, icon: Wrench, permission: "maintenance.read" },
+    { label: "Documents & E-Sign", href: `/${area}/documents`, icon: FileSignature, permission: "documents.read" },
+    { label: "Check-in / Check-out", href: `/${area}/check-in-out`, icon: ClipboardCheck, permission: "checkin.read" },
+    { label: "Reports", href: `/${area}/reports`, icon: BarChart3, permission: "reports.read" },
+  ];
+  if (role === "ADMIN") {
+    items.push(
+      { label: "Managers & Permissions", href: "/admin/managers", icon: ShieldCheck },
+      { label: "Settings", href: "/admin/settings", icon: Settings },
+    );
+  }
+  return items;
+}
 
 export const homeIcon = Home;

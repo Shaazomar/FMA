@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, startTransition, useActionState, useContext, useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { createContext, startTransition, useActionState, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { useFormStatus } from "react-dom";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -94,7 +94,8 @@ const selectClass = "h-9 w-full rounded-lg border border-input bg-background px-
 export function Field({ name, label, options, emptyOption, rows, hint, className, defaultValue, type = "text", ...rest }: FieldProps) {
   const { fieldErrors } = useContext(FormContext);
   const error = fieldErrors?.[name];
-  const id = `f-${name}`;
+  const uid = useId();
+  const id = `f-${name}-${uid}`;
   const shared = { id, name, "aria-invalid": error ? true : undefined, "aria-describedby": error || hint ? `${id}-note` : undefined };
   return (
     <div className={cn("grid gap-1.5", className)}>

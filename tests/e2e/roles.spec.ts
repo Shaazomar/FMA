@@ -2,11 +2,22 @@ import { expect, test } from "@playwright/test";
 import { signIn, trackProblems } from "./helpers";
 
 const ROLES = [
-  { email: "admin@example.com", home: "/admin/dashboard", heading: "Dashboard", role: "Admin", sees: ["Settings"], hidden: [] },
-  { email: "staff@example.com", home: "/staff/dashboard", heading: "Dashboard", role: "Staff", sees: ["Students"], hidden: ["Settings"] },
-  { email: "landlord@example.com", home: "/landlord/dashboard", heading: "Dashboard", role: "Landlord", sees: ["Agreements"], hidden: ["Students", "Settings"] },
-  { email: "student@example.com", home: "/student/dashboard", heading: /Welcome/, role: "Student", sees: ["Find accommodation"], hidden: ["Students", "Settings"] },
-  { email: "cleaner@example.com", home: "/cleaner/tasks", heading: "My tasks", role: "Cleaner", sees: ["History"], hidden: ["Students", "Settings"] },
+  {
+    email: "admin@example.com",
+    home: "/admin/dashboard",
+    heading: "Dashboard",
+    role: "Admin",
+    sees: ["Applications", "Rooms & Beds", "Check-in / Check-out", "Managers & Permissions", "Settings"],
+    hidden: [],
+  },
+  {
+    email: "manager@example.com",
+    home: "/manager/dashboard",
+    heading: "Dashboard",
+    role: "Manager",
+    sees: ["Applications", "Students", "Rooms & Beds", "Check-in / Check-out"],
+    hidden: ["Managers & Permissions", "Settings"],
+  },
 ];
 
 for (const r of ROLES) {
@@ -23,14 +34,57 @@ for (const r of ROLES) {
 }
 
 const PAGES: Record<string, string[]> = {
-  "admin@example.com": ["students", "students/new", "applications", "properties", "properties/new", "rooms", "landlords", "landlords/new", "allocations", "allocations/new", "contracts", "rent", "payments", "cleaning", "cleaning/new", "maintenance", "maintenance/new", "documents", "reports", "notifications", "settings", "settings/users", "settings/invitations", "settings/roles", "settings/integrations", "settings/audit", "search?q=Berlin"].map((p) => `/admin/${p}`),
-  "landlord@example.com": ["dashboard", "properties", "agreements", "finance", "maintenance", "documents", "notifications"].map((p) => `/landlord/${p}`),
-  "student@example.com": ["dashboard", "accommodation", "applications", "applications/new", "agreement", "payments", "maintenance", "maintenance/new", "documents", "notifications", "profile"].map((p) => `/student/${p}`),
-  "cleaner@example.com": ["tasks", "history", "notifications"].map((p) => `/cleaner/${p}`),
+  "admin@example.com": [
+    "students",
+    "students/new",
+    "applications",
+    "properties",
+    "properties/new",
+    "rooms",
+    "landlords",
+    "landlords/new",
+    "allocations",
+    "allocations/new",
+    "contracts",
+    "rent",
+    "payments",
+    "cleaning",
+    "cleaning/new",
+    "maintenance",
+    "maintenance/new",
+    "documents",
+    "check-in-out",
+    "reports",
+    "notifications",
+    "managers",
+    "settings",
+    "settings/users",
+    "settings/invitations",
+    "settings/roles",
+    "settings/integrations",
+    "settings/audit",
+    "search?q=Berlin",
+  ].map((p) => `/admin/${p}`),
+  "manager@example.com": [
+    "dashboard",
+    "students",
+    "applications",
+    "properties",
+    "rooms",
+    "landlords",
+    "allocations",
+    "rent",
+    "cleaning",
+    "maintenance",
+    "documents",
+    "check-in-out",
+    "reports",
+    "notifications",
+  ].map((p) => `/manager/${p}`),
 };
 
 for (const [email, paths] of Object.entries(PAGES)) {
-  test(`every page loads for ${email}`, async ({ page }) => {
+  test(`every back-office page loads cleanly for ${email}`, async ({ page }) => {
     const problems = trackProblems(page);
     await signIn(page, email);
     for (const path of paths) {
@@ -43,11 +97,19 @@ for (const [email, paths] of Object.entries(PAGES)) {
   });
 }
 
-test("staff see the same detail screens under their own URLs", async ({ page }) => {
-  await signIn(page, "staff@example.com");
-  await page.goto("/staff/properties");
+test("public /apply form loads cleanly without authentication", async ({ page }) => {
+  const problems = trackProblems(page);
+  const res = await page.goto("/apply");
+  expect(res?.status()).toBe(200);
+  await expect(page.getByRole("heading", { name: /Apply for Student Accommodation/i })).toBeVisible();
+  expect(problems).toEqual([]);
+});
+
+test("managers see only assigned properties under their area URLs", async ({ page }) => {
+  await signIn(page, "manager@example.com");
+  await page.goto("/manager/properties");
   await page.getByRole("link", { name: "Spree Campus House" }).click();
-  await expect(page).toHaveURL(/\/staff\/properties\/.+/);
+  await expect(page).toHaveURL(/\/manager\/properties\/.+/);
   await expect(page.getByRole("heading", { name: "Rooms and beds" })).toBeVisible();
   await expect(page.getByRole("cell", { name: "Isar Residence" })).toHaveCount(0);
 });
@@ -63,7 +125,7 @@ test("the header menus navigate", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: "Account" })).toBeVisible();
 });
 
-test("the mobile menu opens and navigates", async ({ page }) => {
+test("the mobile menu opens and navigates without horizontal overflow", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await signIn(page, "admin@example.com");
   await page.getByRole("button", { name: "Open navigation" }).click();

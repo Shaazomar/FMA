@@ -13,19 +13,25 @@ const profile = z.object({
   country: optionalText(100),
   institution: optionalText(160),
   courseOfStudy: optionalText(160),
-  studentNumber: optionalText(40),
+  studentNumber: optionalText(60),
   emergencyName: optionalText(120),
   emergencyPhone: optionalText(40),
   emergencyRelation: optionalText(60),
+  notes: optionalText(2000),
 });
 
-export const createStudent = action({ schema: profile.extend({ name: text(120), email, phone: optionalText(40) }), permission: "students.write" }, async (input, actor) => {
-  const student = await service.createStudent(actor, input);
-  return { redirect: `/bo/students/${student.id}` };
-});
+export const createStudent = action(
+  { schema: profile.extend({ name: text(120), email, phone: optionalText(40) }), permission: "students.write" },
+  async (input, actor) => {
+    const created = await service.createStudent(actor, input);
+    return { redirect: `/bo/students/${created.id}` };
+  },
+);
 
-// Permission is checked in the service: students may edit themselves.
-export const updateStudent = action({ schema: profile.extend({ id, name: text(120), phone: optionalText(40), whatsappOptIn: checkbox }) }, async ({ id: studentId, ...input }, actor) => {
-  await service.updateStudent(actor, studentId, input);
-  return "Profile saved.";
-});
+export const updateStudent = action(
+  { schema: profile.extend({ id, name: text(120), phone: optionalText(40), whatsappOptIn: checkbox }) },
+  async ({ id: studentId, ...input }, actor) => {
+    await service.updateStudent(actor, studentId, input);
+    return "Student details saved.";
+  },
+);

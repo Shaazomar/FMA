@@ -2,14 +2,57 @@ import { randomUUID } from "node:crypto";
 import { loadActor } from "@/lib/auth/actor";
 import { db } from "@/lib/database/client";
 import { dateOnly, startOfMonth, todayIn, addMonths, isoDate } from "@/lib/format";
-import type { RoleName } from "@/generated/prisma/enums";
+import { generateAccessLink } from "@/modules/access/service";
+import type { Actor } from "@/lib/permissions/actor";
+import type { AccessSubjectType, RoleName } from "@/generated/prisma/enums";
 
 const TABLES = [
-  "AuditLog", "Notification", "WebhookEvent", "JobRun", "RateLimitBucket", "SystemSetting", "IntegrationConfiguration",
-  "DocumentVersion", "Document", "MaintenanceEvent", "MaintenancePhoto", "MaintenanceAssignment", "MaintenanceRequest",
-  "CleaningPhoto", "CleaningChecklist", "CleaningTask", "Payment", "PaymentTransaction", "Invoice", "RentSchedule",
-  "Contract", "RentalAgreement", "RoomAllocation", "StudentApplication", "Bed", "Room", "PropertyImage",
-  "StaffPropertyAssignment", "Property", "Landlord", "Student", "Invitation", "AuthToken", "Session", "UserRole", "User",
+  "AuditLog",
+  "Notification",
+  "WebhookEvent",
+  "JobRun",
+  "RateLimitBucket",
+  "SystemSetting",
+  "IntegrationConfiguration",
+  "DocumentVersion",
+  "Document",
+  "InspectionPhoto",
+  "CheckOut",
+  "CheckIn",
+  "MaintenanceEvent",
+  "MaintenancePhoto",
+  "MaintenanceAssignment",
+  "MaintenanceRequest",
+  "CleaningPhoto",
+  "CleaningChecklist",
+  "CleaningTask",
+  "CleaningSchedule",
+  "Payment",
+  "PaymentTransaction",
+  "Invoice",
+  "RentSchedule",
+  "Deposit",
+  "Signature",
+  "Contract",
+  "DocumentTemplate",
+  "RentalAgreement",
+  "RoomAllocation",
+  "StudentApplication",
+  "Bed",
+  "Room",
+  "PropertyImage",
+  "StaffPropertyAssignment",
+  "Property",
+  "PortalVerification",
+  "AccessToken",
+  "Landlord",
+  "Student",
+  "Invitation",
+  "AuthToken",
+  "Session",
+  "ManagerPermissions",
+  "UserRole",
+  "User",
 ];
 
 // The suite empties tables between tests. Refuse anything but a local server,
@@ -33,9 +76,24 @@ export async function makeUser(role: RoleName, name = role.toLowerCase()) {
 
 export async function makeActor(role: RoleName, name?: string) {
   const user = await makeUser(role, name);
-  if (role === "STUDENT") await db.student.create({ data: { userId: user.id } });
-  if (role === "LANDLORD") await db.landlord.create({ data: { userId: user.id, contactName: user.name, email: user.email } });
   return (await loadActor(user.id))!;
+}
+
+export async function makeStudent(name = `student-${randomUUID().slice(0, 6)}`, email = `${name}@test.local`) {
+  return db.student.create({
+    data: { name, email, phone: "+49 151 5550000" },
+  });
+}
+
+export async function makeLandlord(contactName = `landlord-${randomUUID().slice(0, 6)}`, email = `${contactName}@test.local`) {
+  return db.landlord.create({
+    data: { contactName, email, phone: "+49 30 5550100" },
+  });
+}
+
+export async function issuePortalToken(actor: Actor, subjectType: AccessSubjectType, subjectId: string) {
+  const link = await generateAccessLink(actor, { subjectType, subjectId, sendEmail: false });
+  return link.path.split("/").pop()!;
 }
 
 export async function makeProperty(landlordId: string, staffUserId?: string, beds = 2, rent = 60000) {
@@ -65,19 +123,18 @@ export async function makeProperty(landlordId: string, staffUserId?: string, bed
   });
 }
 
-// Two isolated portfolios with their own landlord, staff and property.
+// Two isolated portfolios with their own landlord, manager and property.
 export async function makeWorld() {
   const admin = await makeActor("ADMIN");
-  const staffA = await makeActor("STAFF", "staff-a");
-  const staffB = await makeActor("STAFF", "staff-b");
-  const landlordA = await makeActor("LANDLORD", "landlord-a");
-  const landlordB = await makeActor("LANDLORD", "landlord-b");
-  const propertyA = await makeProperty(landlordA.landlordId!, staffA.userId);
-  const propertyB = await makeProperty(landlordB.landlordId!, staffB.userId);
-  const studentA = await makeActor("STUDENT", "student-a");
-  const studentB = await makeActor("STUDENT", "student-b");
-  const cleaner = await makeActor("CLEANER");
-  return { admin, staffA, staffB, landlordA, landlordB, propertyA, propertyB, studentA, studentB, cleaner };
+  const managerA = await makeActor("MANAGER", "manager-a");
+  const managerB = await makeActor("MANAGER", "manager-b");
+  const landlordA = await makeLandlord("landlord-a", "landlord-a@test.local");
+  const landlordB = await makeLandlord("landlord-b", "landlord-b@test.local");
+  const propertyA = await makeProperty(landlordA.id, managerA.userId);
+  const propertyB = await makeProperty(landlordB.id, managerB.userId);
+  const studentA = await makeStudent("student-a", "student-a@test.local");
+  const studentB = await makeStudent("student-b", "student-b@test.local");
+  return { admin, managerA, managerB, landlordA, landlordB, propertyA, propertyB, studentA, studentB };
 }
 
 export const term = () => {

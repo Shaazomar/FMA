@@ -17,7 +17,7 @@ export default async function ContractsPage({ params, searchParams }: AreaProps)
   const { rows, total } = await listContracts(actor, list);
   return (
     <>
-      <PageHeader title="Contracts" description="Rental agreements and their signature status." />
+      <PageHeader title="Agreements & E-Sign" description="Student and landlord agreements with verified signature status." />
       <Panel flush>
         <DataTable
           basePath={`${base}/contracts`}
@@ -25,15 +25,16 @@ export default async function ContractsPage({ params, searchParams }: AreaProps)
           rows={rows}
           total={total}
           rowKey={(c) => c.id}
-          searchPlaceholder="Search by reference or student"
+          searchPlaceholder="Search by reference, student or landlord"
           filters={[{ name: "status", label: "Status", options: enumOptions(ContractStatus, titleCase) }]}
-          emptyTitle="No contracts yet"
-          emptyDescription="A contract is created when a room is allocated."
+          emptyTitle="No agreements yet"
+          emptyDescription="Agreements are created on room allocation or from Documents & E-Sign."
           columns={[
-            { key: "ref", label: "Reference", render: (c) => <Link href={`${base}/contracts/${c.id}`} className="font-medium text-primary hover:underline">{c.agreement.reference}</Link> },
-            { key: "student", label: "Student", render: (c) => c.student.user.name },
-            { key: "property", label: "Property", hideOnMobile: true, render: (c) => c.agreement.property.name },
-            { key: "rent", label: "Rent", align: "right", hideOnMobile: true, render: (c) => formatMoney(c.agreement.monthlyRent, c.agreement.currency) },
+            { key: "ref", label: "Reference", render: (c) => <Link href={`${base}/contracts/${c.id}`} className="font-medium text-[#10102F] hover:text-brand hover:underline">{c.reference ?? c.agreement?.reference ?? c.id.slice(-8)}</Link> },
+            { key: "title", label: "Agreement", hideOnMobile: true, render: (c) => `${c.title} (${titleCase(c.type)})` },
+            { key: "recipient", label: "Recipient", render: (c) => c.student?.name ?? c.landlord?.contactName ?? "—" },
+            { key: "property", label: "Property", hideOnMobile: true, render: (c) => c.agreement?.property.name ?? c.property?.name ?? "—" },
+            { key: "rent", label: "Rent", align: "right", hideOnMobile: true, render: (c) => (c.agreement ? formatMoney(c.agreement.monthlyRent, c.agreement.currency) : "—") },
             { key: "sent", label: "Sent", hideOnMobile: true, render: (c) => formatDate(c.sentAt) },
             { key: "status", label: "Status", render: (c) => <StatusBadge status={c.status} /> },
           ]}

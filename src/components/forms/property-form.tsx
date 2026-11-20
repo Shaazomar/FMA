@@ -3,10 +3,40 @@
 import { ActionForm, CheckField, Field } from "./form";
 import type { FormAction } from "@/lib/forms/state";
 import type { ReactNode } from "react";
+import { moneyInput } from "@/lib/format";
 
-type Values = Partial<{ id: string; landlordId: string; name: string; type: string; addressLine1: string; addressLine2: string | null; city: string; postcode: string; country: string; latitude: string | null; longitude: string | null; description: string | null; amenities: string[]; isListed: boolean }>;
+type Values = Partial<{
+  id: string;
+  landlordId: string;
+  name: string;
+  type: string;
+  addressLine1: string;
+  addressLine2: string | null;
+  city: string;
+  postcode: string;
+  country: string;
+  latitude: string | null;
+  longitude: string | null;
+  description: string | null;
+  rentDetails: string | null;
+  depositAmount: number;
+  amenities: string[];
+  isListed: boolean;
+}>;
 
-export function PropertyForm({ action, values, landlords, types, submit }: { action: FormAction; values?: Values; landlords: { value: string; label: string }[]; types: { value: string; label: string }[]; submit: ReactNode }) {
+export function PropertyForm({
+  action,
+  values,
+  landlords,
+  types,
+  submit,
+}: {
+  action: FormAction;
+  values?: Values;
+  landlords: { value: string; label: string }[];
+  types: { value: string; label: string }[];
+  submit: ReactNode;
+}) {
   return (
     <ActionForm action={action} submit={submit} className="sm:grid-cols-2">
       {values?.id && <input type="hidden" name="id" value={values.id} />}
@@ -18,11 +48,13 @@ export function PropertyForm({ action, values, landlords, types, submit }: { act
       <Field name="addressLine2" label="Address line 2" defaultValue={values?.addressLine2} />
       <Field name="city" label="City" defaultValue={values?.city} required />
       <Field name="postcode" label="Postcode" defaultValue={values?.postcode} required />
+      <Field name="depositAmount" label="Standard security deposit" defaultValue={values?.depositAmount ? moneyInput(values.depositAmount) : "0.00"} />
+      <Field name="rentDetails" label="Rent details summary" defaultValue={values?.rentDetails} placeholder="e.g. Bills & Wi-Fi included" />
       <Field name="latitude" label="Latitude" defaultValue={values?.latitude} hint="Optional" />
       <Field name="longitude" label="Longitude" defaultValue={values?.longitude} hint="Optional" />
       <Field name="amenities" label="Facilities" defaultValue={values?.amenities?.join(", ")} hint="Separate with commas" className="sm:col-span-2" />
       <Field name="description" label="Description" rows={4} defaultValue={values?.description} className="sm:col-span-2" />
-      <CheckField name="isListed" label="Show to students browsing accommodation" defaultChecked={values?.isListed ?? true} />
+      <CheckField name="isListed" label="Available on public application form" defaultChecked={values?.isListed ?? true} />
     </ActionForm>
   );
 }

@@ -21,7 +21,6 @@ export async function DocumentsPanel({ actor, params, basePath, linkOptions }: {
 }) {
   const { rows, total } = await listDocuments(actor, params);
   const canWrite = can(actor, "documents.write");
-  const student = actor.role === "STUDENT";
   return (
     <div className="grid gap-4">
       {canWrite && (
@@ -32,7 +31,7 @@ export async function DocumentsPanel({ actor, params, basePath, linkOptions }: {
               name="category"
               label="Category"
               required
-              options={enumOptions(student ? { STUDENT_ID: "STUDENT_ID", STUDENT_APPLICATION: "STUDENT_APPLICATION" } : DocumentCategory, titleCase)}
+              options={enumOptions(DocumentCategory, titleCase)}
             />
             {linkOptions && (
               <>
@@ -56,9 +55,9 @@ export async function DocumentsPanel({ actor, params, basePath, linkOptions }: {
           filters={[{ name: "category", label: "Category", options: enumOptions(DocumentCategory, titleCase) }]}
           emptyTitle="No documents yet"
           columns={[
-            { key: "title", label: "Document", render: (d) => <span className="font-medium">{d.title}</span> },
+            { key: "title", label: "Document", render: (d) => <span className="font-medium text-[#10102F]">{d.title}</span> },
             { key: "category", label: "Category", hideOnMobile: true, render: (d) => titleCase(d.category) },
-            { key: "about", label: "Linked to", hideOnMobile: true, render: (d) => d.student?.user.name ?? d.property?.name ?? d.landlord?.contactName ?? "—" },
+            { key: "about", label: "Linked to", hideOnMobile: true, render: (d) => d.student?.name ?? d.property?.name ?? d.landlord?.contactName ?? "—" },
             { key: "version", label: "Version", align: "right", hideOnMobile: true, render: (d) => `v${d.currentVersion}` },
             { key: "updated", label: "Updated", hideOnMobile: true, render: (d) => formatDate(d.updatedAt) },
             {
@@ -69,7 +68,7 @@ export async function DocumentsPanel({ actor, params, basePath, linkOptions }: {
                 <div className="flex justify-end gap-1">
                   <a aria-label={`Preview ${d.title}`} target="_blank" rel="noreferrer" href={`/api/documents/${d.id}/download?inline=1`} className="rounded p-1.5 text-muted-foreground hover:bg-muted"><Eye className="size-4" /></a>
                   <a aria-label={`Download ${d.title}`} href={`/api/documents/${d.id}/download`} className="rounded p-1.5 text-muted-foreground hover:bg-muted"><Download className="size-4" /></a>
-                  {canWrite && !student && (
+                  {canWrite && (
                     <details className="relative">
                       <summary className="cursor-pointer rounded px-1.5 py-1 text-xs text-brand hover:bg-muted">New version</summary>
                       <div className="absolute right-0 z-10 mt-1 w-64 rounded-md border border-border bg-card p-3 text-left shadow-md">
@@ -80,7 +79,7 @@ export async function DocumentsPanel({ actor, params, basePath, linkOptions }: {
                       </div>
                     </details>
                   )}
-                  {canWrite && (!student || d.category === "STUDENT_ID" || d.category === "STUDENT_APPLICATION") && (
+                  {canWrite && (
                     <ActionButton action={deleteDocument} fields={{ id: d.id }} size="sm" variant="ghost" confirm={{ title: "Delete this document?", description: "It will no longer be available to anyone.", label: "Delete" }}>Delete</ActionButton>
                   )}
                 </div>
@@ -106,7 +105,7 @@ export async function NotificationsPanel({ actor, params, basePath }: { actor: A
               <li key={n.id} className="flex items-start gap-3 border-b border-border px-4 py-3 last:border-0">
                 <span aria-label={n.readAt ? "Read" : "Unread"} className={`mt-1.5 size-2 shrink-0 rounded-full ${n.readAt ? "bg-transparent" : "bg-brand"}`} />
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-primary">{n.link ? <Link href={n.link} className="hover:underline">{n.title}</Link> : n.title}</p>
+                  <p className="text-sm font-medium text-[#10102F]">{n.link ? <Link href={n.link} className="hover:underline">{n.title}</Link> : n.title}</p>
                   <p className="whitespace-pre-line text-sm text-muted-foreground">{n.body}</p>
                   <p className="mt-0.5 text-xs text-muted-foreground">{formatDateTime(n.createdAt)}</p>
                 </div>
@@ -125,13 +124,13 @@ export async function NotificationsPanel({ actor, params, basePath }: { actor: A
   );
 }
 
-export function PhotoGrid({ photos, kind }: { photos: { id: string; label: string }[]; kind: "cleaning" | "maintenance" | "property" }) {
+export function PhotoGrid({ photos, kind }: { photos: { id: string; label: string }[]; kind: "cleaning" | "maintenance" | "property" | "inspection" }) {
   if (photos.length === 0) return <p className="text-sm text-muted-foreground">No photographs yet.</p>;
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
       {photos.map((p) => (
         <a key={p.id} href={`/api/photos/${kind}/${p.id}`} target="_blank" rel="noreferrer" className="group relative block aspect-[4/3] overflow-hidden rounded-md bg-muted">
-          {/* eslint-disable-next-line @next/next/no-img-element -- signed, short-lived URLs cannot go through the image optimizer */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src={`/api/photos/${kind}/${p.id}`} alt={p.label} className="h-full w-full object-cover" loading="lazy" />
           <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 py-0.5 text-[11px] text-white">{p.label}</span>
         </a>

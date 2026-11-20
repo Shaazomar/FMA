@@ -38,9 +38,27 @@ export function lastToken(to: string) {
   const lines = readFileSync(`${E2E_SANDBOX}/sandbox-mail.log`, "utf8").trim().split("\n").reverse();
   for (const line of lines) {
     const entry = JSON.parse(line);
-    if (entry.to === to && /token=/.test(entry.text ?? "")) return entry.text.match(/\/[\w-]+\?token=[\w-]+/)[0] as string;
+    if (entry.to === to && /(\/invite\?token=|\/student\/|\/landlord\/)/.test(entry.text ?? "")) {
+      const match =
+        entry.text.match(/\/invite\?token=[\w-]+/) ??
+        entry.text.match(/\/student\/[\w-]+/) ??
+        entry.text.match(/\/landlord\/[\w-]+/);
+      if (match) return match[0] as string;
+    }
   }
-  throw new Error(`No token mail for ${to}`);
+  throw new Error(`No access/invite token mail for ${to}`);
+}
+
+export function lastOtpCode(to: string) {
+  const lines = readFileSync(`${E2E_SANDBOX}/sandbox-mail.log`, "utf8").trim().split("\n").reverse();
+  for (const line of lines) {
+    const entry = JSON.parse(line);
+    if (entry.to === to) {
+      const match = (entry.text ?? "").match(/\b(\d{6})\b/);
+      if (match) return match[1] as string;
+    }
+  }
+  throw new Error(`No OTP mail for ${to}`);
 }
 
 export const toast = (page: Page, text: string | RegExp) => expect(page.getByText(text).first()).toBeVisible();

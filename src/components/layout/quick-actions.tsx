@@ -11,6 +11,7 @@ export function QuickActions({ area, icon }: { area: string; icon: ReactNode }) 
     ["Allocate room", "allocations/new"],
     ["New cleaning task", "cleaning/new"],
     ["New maintenance request", "maintenance/new"],
+    ["Check-in / Check-out", "check-in-out"],
     ["Add property", "properties/new"],
   ];
   return (

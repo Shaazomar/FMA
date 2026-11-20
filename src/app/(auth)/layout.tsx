@@ -7,9 +7,16 @@ export default async function AuthLayout({ children }: { children: ReactNode }) 
   const actor = await getActor();
   if (actor) redirect(ROLE_HOME[actor.role]);
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center px-4 py-10">
-      <p className="mb-6 text-sm font-semibold tracking-tight text-primary">Student Accommodation</p>
-      <div className="w-full max-w-sm rounded-lg border border-border bg-card p-6 shadow-[0_1px_2px_rgba(18,38,74,0.04)]">{children}</div>
+    <main className="flex min-h-screen flex-col items-center justify-center bg-background px-4 py-10">
+      <div className="mb-6 flex items-center gap-2.5">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/fma-logo.svg" alt="Find Me Accommodation" className="size-9 rounded-lg shadow-sm" />
+        <div>
+          <p className="text-base font-bold tracking-tight text-[#10102F]">Find Me Accommodation</p>
+          <p className="text-xs text-muted-foreground">The Right Provider</p>
+        </div>
+      </div>
+      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-sm">{children}</div>
     </main>
   );
 }

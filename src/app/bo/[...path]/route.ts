@@ -7,7 +7,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const { path } = await params;
   const actor = await getActor();
   if (!actor) return NextResponse.redirect(new URL("/login", request.url));
-  const area = actor.role === "ADMIN" ? "admin" : actor.role === "STAFF" ? "staff" : null;
+  const area = actor.role === "ADMIN" ? "admin" : actor.role === "MANAGER" ? "manager" : null;
   const safe = path.filter((p) => /^[\w-]+$/.test(p)).join("/");
   return NextResponse.redirect(new URL(area ? `/${area}/${safe}` : ROLE_HOME[actor.role], request.url));
 }

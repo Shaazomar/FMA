@@ -18,7 +18,7 @@ export default async function AllocationsPage({ params, searchParams }: AreaProp
   const [{ rows, total }, properties] = await Promise.all([listAllocations(actor, list), propertyOptions(actor)]);
   return (
     <>
-      <PageHeader title="Allocations" actions={<LinkButton href={`${base}/allocations/new`}>Allocate room</LinkButton>} />
+      <PageHeader title="Room Allocations" actions={<LinkButton href={`${base}/allocations/new`}>Allocate room</LinkButton>} />
       <Panel flush>
         <DataTable
           basePath={`${base}/allocations`}
@@ -33,9 +33,9 @@ export default async function AllocationsPage({ params, searchParams }: AreaProp
           ]}
           emptyTitle="No allocations yet"
           columns={[
-            { key: "student", label: "Student", render: (a) => <Link href={`${base}/allocations/${a.id}`} className="font-medium text-primary hover:underline">{a.student.user.name}</Link> },
+            { key: "student", label: "Student", render: (a) => <Link href={`${base}/allocations/${a.id}`} className="font-medium text-[#10102F] hover:text-brand hover:underline">{a.student.name}</Link> },
             { key: "property", label: "Property", hideOnMobile: true, render: (a) => a.bed.room.property.name },
-            { key: "room", label: "Room", render: (a) => `${a.bed.room.roomNumber}, ${a.bed.label}` },
+            { key: "room", label: "Room & Bed", render: (a) => `${a.bed.room.roomNumber}, ${a.bed.label}` },
             { key: "start", label: "Start", sortKey: "start", hideOnMobile: true, render: (a) => formatDate(a.startDate) },
             { key: "end", label: "End", hideOnMobile: true, render: (a) => formatDate(a.endDate) },
             { key: "status", label: "Status", render: (a) => <StatusBadge status={a.status} /> },

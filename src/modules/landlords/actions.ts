@@ -14,6 +14,11 @@ const landlord = z.object({
   postcode: optionalText(20),
   country: optionalText(100),
   taxNumber: optionalText(40),
+  bankName: optionalText(120),
+  bankAccountHolder: optionalText(120),
+  bankIban: optionalText(64),
+  bankBic: optionalText(32),
+  paymentNotes: optionalText(1000),
   notes: optionalText(2000),
 });
 

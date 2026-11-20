@@ -21,7 +21,7 @@ export type ReportResult = {
   chart?: { label: string; value: number; format?: "money" | "percent" | "number" }[];
 };
 
-export const REPORTS: { key: string; title: string; permission: Permission; audience?: RoleName[] }[] = [
+export const REPORTS: { key: string; title: string; permission: Permission }[] = [
   { key: "occupancy", title: "Occupancy", permission: "reports.read" },
   { key: "property-performance", title: "Property performance", permission: "reports.read" },
   { key: "registrations", title: "Student registrations", permission: "students.read" },
@@ -127,13 +127,12 @@ const builders: Record<string, (actor: Actor, f: ReportFilters, currency: string
   async registrations(actor, filters) {
     const students = await db.student.findMany({
       where: { AND: [studentScope(actor), { createdAt: { gte: filters.from, lt: addDays(filters.to, 1) } }] },
-      include: { user: { select: { name: true, email: true } } },
       orderBy: { createdAt: "desc" },
       take: 1000,
     });
     return {
       columns: [{ key: "name", label: "Student" }, { key: "email", label: "Email" }, { key: "institution", label: "Institution" }, { key: "status", label: "Status" }, { key: "registered", label: "Registered" }],
-      rows: students.map((s) => ({ name: s.user.name, email: s.user.email, institution: s.institution ?? "—", status: titleCase(s.status), registered: formatDate(s.createdAt) })),
+      rows: students.map((s) => ({ name: s.name, email: s.email, institution: s.institution ?? "—", status: titleCase(s.status), registered: formatDate(s.createdAt) })),
       summary: [{ label: "Registered", value: String(students.length) }],
     };
   },
@@ -172,20 +171,27 @@ const builders: Record<string, (actor: Actor, f: ReportFilters, currency: string
   async cleaning(actor, filters) {
     const tasks = await db.cleaningTask.findMany({
       where: { AND: [cleaningScope(actor), { scheduledFor: { gte: filters.from, lt: addDays(filters.to, 1) } }, filters.propertyId ? { propertyId: filters.propertyId } : {}] },
-      include: { assignedTo: { select: { name: true } } },
+      include: { student: { select: { name: true } } },
     });
-    const byCleaner = new Map<string, { total: number; done: number; attention: number }>();
+    const byStudent = new Map<string, { total: number; done: number; missed: number }>();
     for (const t of tasks) {
-      const row = byCleaner.get(t.assignedTo.name) ?? { total: 0, done: 0, attention: 0 };
+      const key = t.student?.name ?? "Unassigned";
+      const row = byStudent.get(key) ?? { total: 0, done: 0, missed: 0 };
       row.total++;
-      if (t.status === "COMPLETED") row.done++;
-      if (t.status === "REQUIRES_ATTENTION") row.attention++;
-      byCleaner.set(t.assignedTo.name, row);
+      if (t.status === "COMPLETED" || t.status === "VERIFIED") row.done++;
+      if (t.status === "MISSED") row.missed++;
+      byStudent.set(key, row);
     }
-    const done = tasks.filter((t) => t.status === "COMPLETED").length;
+    const done = tasks.filter((t) => t.status === "COMPLETED" || t.status === "VERIFIED").length;
     return {
-      columns: [{ key: "cleaner", label: "Cleaner" }, { key: "total", label: "Tasks", align: "right" }, { key: "done", label: "Completed", align: "right" }, { key: "attention", label: "Needs attention", align: "right" }, { key: "rate", label: "Completion", align: "right" }],
-      rows: [...byCleaner].map(([cleaner, r]) => ({ cleaner, ...r, rate: `${pct(r.done, r.total)}%` })),
+      columns: [
+        { key: "student", label: "Assigned Student" },
+        { key: "total", label: "Tasks", align: "right" },
+        { key: "done", label: "Completed / Verified", align: "right" },
+        { key: "missed", label: "Missed", align: "right" },
+        { key: "rate", label: "Completion", align: "right" },
+      ],
+      rows: [...byStudent].map(([student, r]) => ({ student, ...r, rate: `${pct(r.done, r.total)}%` })),
       summary: [{ label: "Tasks", value: String(tasks.length) }, { label: "Completion", value: `${pct(done, tasks.length)}%` }],
     };
   },
@@ -236,7 +242,6 @@ const builders: Record<string, (actor: Actor, f: ReportFilters, currency: string
 };
 
 async function unpaidReport(actor: Actor, filters: ReportFilters, currency: string, overdueOnly: boolean) {
-  const landlord = actor.role === RoleName.LANDLORD;
   const invoices = await db.invoice.findMany({
     where: {
       AND: [
@@ -246,7 +251,7 @@ async function unpaidReport(actor: Actor, filters: ReportFilters, currency: stri
         filters.propertyId ? { propertyId: filters.propertyId } : {},
       ],
     },
-    include: { property: { select: { name: true } }, student: { include: { user: { select: { name: true } } } } },
+    include: { property: { select: { name: true } }, student: { select: { name: true } } },
     orderBy: { dueDate: "asc" },
     take: 1000,
   });
@@ -254,8 +259,7 @@ async function unpaidReport(actor: Actor, filters: ReportFilters, currency: stri
   return {
     columns: [
       { key: "number", label: "Invoice" },
-      // Landlords see property totals, never who owes the money.
-      ...(landlord ? [] : [{ key: "student", label: "Student" }]),
+      { key: "student", label: "Student" },
       { key: "property", label: "Property" },
       { key: "due", label: "Due" },
       { key: "status", label: "Status" },
@@ -263,7 +267,7 @@ async function unpaidReport(actor: Actor, filters: ReportFilters, currency: stri
     ],
     rows: invoices.map((i) => ({
       number: i.number,
-      ...(landlord ? {} : { student: i.student.user.name }),
+      student: i.student.name,
       property: i.property.name,
       due: formatDate(i.dueDate),
       status: titleCase(i.status),
@@ -285,7 +289,6 @@ export async function runReport(actor: Actor, key: string, filters: ReportFilter
 
 export function csvCell(value: string | number) {
   const text = String(value);
-  // Spreadsheet apps execute cells beginning with these characters.
   const guarded = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
   return `"${guarded.replace(/"/g, '""')}"`;
 }
@@ -301,6 +304,7 @@ export async function backOfficeDashboard(actor: Actor, filters: DashboardFilter
   assertCan(actor, "properties.read");
   const settings = await getSettings();
   const today = todayIn(settings.timeZone);
+  const nextWeek = addDays(today, 7);
   const property: Prisma.PropertyWhereInput = {
     ...propertyScope(actor),
     archivedAt: null,
@@ -311,35 +315,115 @@ export async function backOfficeDashboard(actor: Actor, filters: DashboardFilter
   const live = { status: { in: ["RESERVED", "ACTIVE"] as ("RESERVED" | "ACTIVE")[] } };
   const paidWindow = { paidAt: { gte: filters.from, lt: addDays(filters.to, 1) } };
 
-  const [properties, rooms, beds, occupied, students, pendingApps, newApps, windowPayments, unpaid, statusGroups, maintenanceOpen, urgent, cleaningAll, cleaningDone, recentPayments, activity, approvals] = await Promise.all([
+  const [
+    properties,
+    roomRows,
+    beds,
+    occupied,
+    students,
+    activeStudents,
+    pendingApps,
+    newApps,
+    windowPayments,
+    unpaid,
+    statusGroups,
+    pendingAgreements,
+    maintenanceOpen,
+    urgent,
+    cleaningAll,
+    cleaningDone,
+    recentPayments,
+    activity,
+    approvals,
+    upcomingCheckIns,
+    upcomingCheckOuts,
+    dueTodayInvoices,
+    overdueInvoicesList,
+    awaitingContracts,
+    todaysCleaning,
+    openMaintenanceList,
+  ] = await Promise.all([
     db.property.count({ where: property }),
-    db.room.count({ where: { archivedAt: null, property } }),
+    db.room.findMany({
+      where: { archivedAt: null, property },
+      include: { beds: { include: { allocations: { where: { ...live, startDate: { lte: today }, endDate: { gt: today } }, select: { id: true } } } } },
+    }),
     db.bed.count({ where: { status: "IN_SERVICE", room: { archivedAt: null, property } } }),
     db.bed.count({ where: { status: "IN_SERVICE", room: { archivedAt: null, property }, allocations: { some: { ...live, startDate: { lte: today }, endDate: { gt: today } } } } }),
     db.student.count({ where: studentScope(actor) }),
+    db.student.count({ where: { AND: [studentScope(actor), { status: "ACTIVE" }] } }),
     db.studentApplication.count({ where: { AND: [applicationScope(actor), { status: { in: ["SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUIRED"] } }, filters.propertyId ? { propertyId: filters.propertyId } : {}] } }),
     db.studentApplication.count({ where: { AND: [applicationScope(actor), { submittedAt: { gte: filters.from, lt: addDays(filters.to, 1) } }] } }),
     db.payment.findMany({ where: { status: "COMPLETED", ...paidWindow, invoice: { property } }, select: { amount: true } }),
     db.invoice.findMany({ where: { status: { in: ["PENDING", "PARTIALLY_PAID", "OVERDUE", "FAILED"] }, property, ...statusFilter }, select: { amount: true, amountPaid: true, status: true } }),
     db.invoice.groupBy({ by: ["status"], where: { property, dueDate: { gte: filters.from, lte: filters.to } }, _count: true }),
+    db.contract.count({ where: { status: { in: ["DRAFT", "SENT", "VIEWED", "PARTIALLY_SIGNED"] }, OR: [{ property }, { agreement: { property } }] } }),
     db.maintenanceRequest.count({ where: { property, status: { notIn: ["RESOLVED", "CLOSED"] } } }),
     db.maintenanceRequest.count({ where: { property, status: { notIn: ["RESOLVED", "CLOSED"] }, priority: { in: ["HIGH", "URGENT"] } } }),
     db.cleaningTask.count({ where: { property, scheduledFor: { gte: filters.from, lt: addDays(filters.to, 1) } } }),
-    db.cleaningTask.count({ where: { property, status: "COMPLETED", scheduledFor: { gte: filters.from, lt: addDays(filters.to, 1) } } }),
+    db.cleaningTask.count({ where: { property, status: { in: ["COMPLETED", "VERIFIED"] }, scheduledFor: { gte: filters.from, lt: addDays(filters.to, 1) } } }),
     db.payment.findMany({
       where: { invoice: { property } },
-      include: { student: { include: { user: { select: { name: true } } } }, invoice: { select: { number: true } } },
+      include: { student: { select: { name: true } }, invoice: { select: { number: true } } },
       orderBy: { paidAt: "desc" },
       take: 6,
     }),
     actor.role === RoleName.ADMIN ? db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 8 }) : db.auditLog.findMany({ where: { actorId: actor.userId }, orderBy: { createdAt: "desc" }, take: 8 }),
     db.studentApplication.findMany({
       where: { AND: [applicationScope(actor), { status: { in: ["SUBMITTED", "UNDER_REVIEW"] } }] },
-      include: { student: { include: { user: { select: { name: true } } } }, property: { select: { name: true } } },
+      include: { student: { select: { name: true } }, property: { select: { name: true } } },
       orderBy: { submittedAt: "asc" },
       take: 5,
     }),
+    // Today's Activities (PDF Section 4)
+    db.roomAllocation.findMany({
+      where: { status: { in: ["RESERVED", "ACTIVE"] }, checkIn: null, startDate: { lte: nextWeek }, bed: { room: { property } } },
+      include: { student: { select: { name: true } }, bed: { include: { room: { include: { property: { select: { name: true } } } } } } },
+      orderBy: { startDate: "asc" },
+      take: 5,
+    }),
+    db.roomAllocation.findMany({
+      where: { status: "ACTIVE", checkOut: null, endDate: { lte: nextWeek }, bed: { room: { property } } },
+      include: { student: { select: { name: true } }, bed: { include: { room: { include: { property: { select: { name: true } } } } } } },
+      orderBy: { endDate: "asc" },
+      take: 5,
+    }),
+    db.invoice.findMany({
+      where: { property, status: { in: ["PENDING", "PARTIALLY_PAID"] }, dueDate: { gte: today, lte: nextWeek } },
+      include: { student: { select: { name: true } } },
+      orderBy: { dueDate: "asc" },
+      take: 5,
+    }),
+    db.invoice.findMany({
+      where: { property, status: "OVERDUE" },
+      include: { student: { select: { name: true } } },
+      orderBy: { dueDate: "asc" },
+      take: 5,
+    }),
+    db.contract.findMany({
+      where: { status: { in: ["SENT", "VIEWED", "PARTIALLY_SIGNED"] }, OR: [{ property }, { agreement: { property } }] },
+      include: { student: { select: { name: true } }, landlord: { select: { contactName: true } } },
+      orderBy: { sentAt: "asc" },
+      take: 5,
+    }),
+    db.cleaningTask.findMany({
+      where: { property, status: { in: ["SCHEDULED", "ASSIGNED", "COMPLETED"] }, scheduledFor: { lte: addDays(today, 2) } },
+      include: { property: { select: { name: true } }, student: { select: { name: true } } },
+      orderBy: { scheduledFor: "asc" },
+      take: 5,
+    }),
+    db.maintenanceRequest.findMany({
+      where: { property, status: { notIn: ["RESOLVED", "CLOSED"] } },
+      include: { property: { select: { name: true } } },
+      orderBy: { createdAt: "desc" },
+      take: 5,
+    }),
   ]);
+
+  const occupiedRooms = roomRows.filter((r) => r.beds.some((b) => b.allocations.length > 0)).length;
+  const availableRooms = roomRows.filter((r) => r.status === "AVAILABLE" && r.beds.some((b) => b.status === "IN_SERVICE" && b.allocations.length === 0)).length;
+  const pendingRent = unpaid.filter((i) => i.status !== "OVERDUE").reduce((s, i) => s + outstanding(i), 0);
+  const overdueRent = unpaid.filter((i) => i.status === "OVERDUE").reduce((s, i) => s + outstanding(i), 0);
 
   const trendStart = addMonths(startOfMonth(today), -11);
   const [trendPayments, trendAllocations] = await Promise.all([
@@ -364,16 +448,22 @@ export async function backOfficeDashboard(actor: Actor, filters: DashboardFilter
     currency: settings.currency,
     kpis: {
       properties,
-      rooms,
+      rooms: roomRows.length,
+      availableRooms,
+      occupiedRooms,
       beds,
       occupied,
       available: beds - occupied,
       occupancy: pct(occupied, beds),
       students,
+      activeStudents,
       pendingApps,
       newApps,
+      pendingAgreements,
       revenue: windowPayments.reduce((s, p) => s + p.amount, 0),
-      outstanding: unpaid.reduce((s, i) => s + outstanding(i), 0),
+      pendingRent,
+      overdueRent,
+      outstanding: pendingRent + overdueRent,
       overdueCount: unpaid.filter((i) => i.status === "OVERDUE").length,
       maintenanceOpen,
       urgent,
@@ -381,42 +471,95 @@ export async function backOfficeDashboard(actor: Actor, filters: DashboardFilter
       cleaningDone,
       cleaningRate: pct(cleaningDone, cleaningAll),
     },
+    todayActivities: {
+      approvals,
+      upcomingCheckIns,
+      upcomingCheckOuts,
+      dueTodayInvoices,
+      overdueInvoicesList,
+      awaitingContracts,
+      todaysCleaning,
+      openMaintenanceList,
+    },
     revenueTrend,
     occupancyTrend,
     paymentStatus: statusGroups.map((g) => ({ status: g.status, label: titleCase(g.status), count: g._count })),
     recentPayments,
     activity,
-    approvals,
   };
 }
 
-export async function landlordDashboard(actor: Actor) {
+export async function landlordPortalData(landlordId: string) {
   const settings = await getSettings();
   const today = todayIn(settings.timeZone);
-  const from = addMonths(startOfMonth(today), -5);
-  const filters = { from, to: today };
-  const rows = await occupancyRows(actor, filters);
-  const [revenue, unpaid, maintenance] = await Promise.all([
-    revenueByProperty(actor, filters),
-    db.invoice.findMany({ where: { AND: [invoiceScope(actor), { status: { in: ["PENDING", "PARTIALLY_PAID", "OVERDUE", "FAILED"] } }] }, select: { amount: true, amountPaid: true } }),
+  const properties = await db.property.findMany({
+    where: { landlordId, archivedAt: null },
+    include: {
+      images: { orderBy: { position: "asc" }, take: 3 },
+      rooms: {
+        where: { archivedAt: null },
+        orderBy: { roomNumber: "asc" },
+        include: {
+          beds: {
+            include: {
+              allocations: {
+                where: { status: { in: ["RESERVED", "ACTIVE"] }, startDate: { lte: today }, endDate: { gt: today } },
+                include: { student: { select: { id: true, name: true, institution: true, status: true } } },
+              },
+            },
+          },
+        },
+      },
+    },
+    orderBy: { name: "asc" },
+  });
+
+  const [invoices, payments, maintenance, contracts, documents] = await Promise.all([
+    db.invoice.findMany({ where: { property: { landlordId } }, include: { property: { select: { name: true } } }, orderBy: { dueDate: "desc" }, take: 50 }),
+    db.payment.findMany({ where: { status: "COMPLETED", invoice: { property: { landlordId } } }, include: { invoice: { select: { number: true, property: { select: { name: true } } } } }, orderBy: { paidAt: "desc" }, take: 50 }),
     db.maintenanceRequest.findMany({
-      where: { AND: [maintenanceScope(actor), { status: { notIn: ["RESOLVED", "CLOSED"] } }] },
-      include: { property: { select: { name: true } } },
+      where: { property: { landlordId } },
+      include: { property: { select: { name: true } }, room: { select: { roomNumber: true } } },
       orderBy: { createdAt: "desc" },
-      take: 5,
+      take: 30,
+    }),
+    db.contract.findMany({
+      where: { OR: [{ landlordId }, { agreement: { property: { landlordId } } }] },
+      include: {
+        property: { select: { name: true } },
+        agreement: { include: { property: { select: { name: true } }, allocation: { include: { bed: { include: { room: true } } } } } },
+        documents: { where: { deletedAt: null } },
+        signatures: true,
+      },
+      orderBy: { createdAt: "desc" },
+    }),
+    db.document.findMany({
+      where: { deletedAt: null, category: { in: ["PROPERTY", "LANDLORD_AGREEMENT"] }, OR: [{ landlordId }, { property: { landlordId } }] },
+      orderBy: { updatedAt: "desc" },
     }),
   ]);
-  const beds = rows.reduce((s, r) => s + r.beds, 0);
-  const occupied = rows.reduce((s, r) => s + r.occupied, 0);
+
+  const totalBeds = properties.reduce((s, p) => s + p.rooms.reduce((rs, r) => rs + r.beds.filter((b) => b.status === "IN_SERVICE").length, 0), 0);
+  const occupiedBeds = properties.reduce(
+    (s, p) => s + p.rooms.reduce((rs, r) => rs + r.beds.filter((b) => b.status === "IN_SERVICE" && b.allocations.length > 0).length, 0),
+    0,
+  );
+  const collected = payments.reduce((s, p) => s + p.amount, 0);
+  const totalOutstanding = invoices.filter((i) => !["PAID", "REFUNDED"].includes(i.status)).reduce((s, i) => s + outstanding(i), 0);
+
   return {
     currency: settings.currency,
-    properties: rows.map((r) => ({ ...r, collected: revenue.get(r.id) ?? 0 })),
-    beds,
-    occupied,
-    occupancy: pct(occupied, beds),
-    collected: [...revenue.values()].reduce((s, v) => s + v, 0),
-    outstanding: unpaid.reduce((s, i) => s + outstanding(i), 0),
+    properties,
+    totalBeds,
+    occupiedBeds,
+    occupancy: pct(occupiedBeds, totalBeds),
+    collected,
+    outstanding: totalOutstanding,
+    invoices,
+    payments,
     maintenance,
+    contracts,
+    documents,
   };
 }
 
@@ -424,7 +567,7 @@ export async function globalSearch(actor: Actor, q: string) {
   const term = { contains: q, mode: "insensitive" as const };
   const [students, properties, invoices] = await Promise.all([
     can(actor, "students.read")
-      ? db.student.findMany({ where: { AND: [studentScope(actor), { OR: [{ user: { name: term } }, { user: { email: term } }] }] }, include: { user: { select: { name: true, email: true } } }, take: 8 })
+      ? db.student.findMany({ where: { AND: [studentScope(actor), { OR: [{ name: term }, { email: term }] }] }, take: 8 })
       : [],
     db.property.findMany({ where: { ...propertyScope(actor), OR: [{ name: term }, { city: term }] }, select: { id: true, name: true, city: true }, take: 8 }),
     can(actor, "rent.read") ? db.invoice.findMany({ where: { AND: [invoiceScope(actor), { number: term }] }, select: { id: true, number: true, status: true }, take: 8 }) : [],

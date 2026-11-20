@@ -5,9 +5,8 @@ import { ConflictError, NotFoundError } from "@/lib/errors";
 import { contains, type ListParams } from "@/lib/list";
 import { assertCan, type Actor } from "@/lib/permissions/actor";
 import { landlordScope } from "@/lib/permissions/scope";
-import { createInvitationRecord, deliverInvitation } from "@/modules/invitations/service";
-import { createUserWithRole } from "@/modules/users/service";
-import { RoleName } from "@/generated/prisma/enums";
+import { generateAccessLink } from "@/modules/access/service";
+import { AccessSubjectType } from "@/generated/prisma/enums";
 import type { Prisma } from "@/generated/prisma/client";
 
 export type LandlordInput = {
@@ -20,6 +19,11 @@ export type LandlordInput = {
   postcode?: string;
   country?: string;
   taxNumber?: string;
+  bankName?: string;
+  bankAccountHolder?: string;
+  bankIban?: string;
+  bankBic?: string;
+  paymentNotes?: string;
   notes?: string;
 };
 
@@ -45,7 +49,7 @@ export async function listLandlords(actor: Actor, params: ListParams) {
 
 export async function landlordOptions(actor: Actor) {
   return db.landlord.findMany({
-    where: { archivedAt: null, ...(actor.role === RoleName.ADMIN || actor.role === RoleName.STAFF ? {} : landlordScope(actor)) },
+    where: { archivedAt: null, ...landlordScope(actor) },
     select: { id: true, contactName: true, companyName: true },
     orderBy: { contactName: "asc" },
   });
@@ -56,8 +60,19 @@ export async function getLandlord(actor: Actor, id: string) {
   const landlord = await db.landlord.findFirst({
     where: { id, ...landlordScope(actor) },
     include: {
-      properties: { where: { archivedAt: null }, include: { rooms: { where: { archivedAt: null }, include: { beds: true } } } },
+      properties: {
+        where: { archivedAt: null },
+        include: {
+          rooms: { where: { archivedAt: null }, include: { beds: true } },
+          invoices: { select: { amount: true, amountPaid: true, status: true } },
+        },
+      },
+      contracts: {
+        include: { property: { select: { name: true } }, signatures: true },
+        orderBy: { createdAt: "desc" },
+      },
       documents: { where: { deletedAt: null }, orderBy: { createdAt: "desc" } },
+      accessTokens: { where: { revokedAt: null, expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 1 },
     },
   });
   if (!landlord) throw new NotFoundError();
@@ -66,20 +81,23 @@ export async function getLandlord(actor: Actor, id: string) {
 
 export async function createLandlord(actor: Actor, input: LandlordInput) {
   assertCan(actor, "landlords.write");
-  const { landlord, invite } = await db.$transaction(async (tx) => {
-    const user = await createUserWithRole({ name: input.contactName, email: input.email, phone: input.phone, role: RoleName.LANDLORD }, tx);
-    const landlord = await tx.landlord.create({ data: { ...input, email: user.email, userId: user.id } });
-    const invite = await createInvitationRecord(tx, { userId: user.id, email: user.email, role: RoleName.LANDLORD, invitedById: actor.userId });
-    return { landlord, invite };
-  });
+  const email = input.email.trim().toLowerCase();
+  if (await db.landlord.findUnique({ where: { email } })) {
+    throw new ConflictError("A landlord with that email address already exists.");
+  }
+  const landlord = await db.landlord.create({ data: { ...input, email } });
   await audit(actor, { action: "landlord.created", entityType: "Landlord", entityId: landlord.id });
-  return { ...landlord, delivery: await deliverInvitation(invite.invitationId, invite.token) };
+  const link = await generateAccessLink(actor, { subjectType: AccessSubjectType.LANDLORD, subjectId: landlord.id, sendEmail: true });
+  return { ...landlord, link };
 }
 
 export async function updateLandlord(actor: Actor, id: string, input: LandlordInput) {
   assertCan(actor, "landlords.write");
   await getLandlord(actor, id);
-  await db.landlord.update({ where: { id }, data: { ...input, email: undefined } });
+  const email = input.email.trim().toLowerCase();
+  const conflict = await db.landlord.findFirst({ where: { email, id: { not: id } } });
+  if (conflict) throw new ConflictError("Another landlord already uses that email.");
+  await db.landlord.update({ where: { id }, data: { ...input, email } });
   await audit(actor, { action: "landlord.updated", entityType: "Landlord", entityId: id });
 }
 

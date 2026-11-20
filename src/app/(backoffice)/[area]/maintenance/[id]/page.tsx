@@ -4,7 +4,7 @@ import { Facts, PageHeader, Panel } from "@/components/layout/page";
 import { PhotoGrid, Timeline } from "@/components/layout/shared-lists";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { backOffice, type RecordProps } from "@/lib/backoffice";
-import { titleCase } from "@/lib/format";
+import { formatDateTime, titleCase } from "@/lib/format";
 import { load } from "@/lib/load";
 import { addNote, assignTechnician, setPriority, updateStatus, uploadPhoto } from "@/modules/maintenance/actions";
 import { getMaintenance, nextStatuses } from "@/modules/maintenance/service";
@@ -23,13 +23,20 @@ export default async function MaintenanceRequestPage({ params }: RecordProps) {
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="grid content-start gap-4 lg:col-span-2">
           <Panel title="Issue">
-            <Facts items={[["Category", titleCase(r.category)], ["Reported by", r.student?.user.name ?? "Staff"], ["Technician", technician ? `${technician.technicianName}${technician.technicianPhone ? `, ${technician.technicianPhone}` : ""}` : "Not assigned"]]} />
+            <Facts
+              items={[
+                ["Category", titleCase(r.category)],
+                ["Reported by", r.student?.name ?? "Back office"],
+                ["Date reported", formatDateTime(r.createdAt)],
+                ["Assigned responsibility", technician ? `${technician.technicianName}${technician.technicianPhone ? `, ${technician.technicianPhone}` : ""}` : "Not assigned"],
+              ]}
+            />
             <p className="mt-4 text-sm whitespace-pre-line">{r.description}</p>
           </Panel>
           <Panel title="Photographs">
             <PhotoGrid kind="maintenance" photos={r.photos.map((p) => ({ id: p.id, label: titleCase(p.stage) }))} />
             <div className="mt-4">
-              <ActionForm action={uploadPhoto} submit="Upload completion photo" reset className="max-w-sm">
+              <ActionForm action={uploadPhoto} submit="Upload resolution photo" reset className="max-w-sm">
                 <input type="hidden" name="id" value={id} />
                 <input type="hidden" name="stage" value="COMPLETION" />
                 <Field name="file" label="Image" type="file" accept="image/png,image/jpeg,image/webp" required />
@@ -47,7 +54,7 @@ export default async function MaintenanceRequestPage({ params }: RecordProps) {
           <Panel title="Priority">
             <div className="flex flex-wrap gap-1.5">{Object.keys(MaintenancePriority).map((p) => <ActionButton key={p} action={setPriority} fields={{ id, priority: p }} size="sm" variant={p === r.priority ? "secondary" : "ghost"}>{titleCase(p)}</ActionButton>)}</div>
           </Panel>
-          <Panel title="Assign technician">
+          <Panel title="Assign responsibility">
             <ActionForm action={assignTechnician} submit="Assign" reset>
               <input type="hidden" name="id" value={id} />
               <Field name="technicianName" label="Name" required />

@@ -9,14 +9,11 @@ import { getEmailProvider } from "@/lib/integrations/email";
 import { contains, type ListParams } from "@/lib/list";
 import { logger } from "@/lib/logger";
 import { can, type Actor } from "@/lib/permissions/actor";
-import { studentScope } from "@/lib/permissions/scope";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { getSettings } from "@/lib/settings";
 import { InvitationStatus, RoleName } from "@/generated/prisma/enums";
 import type { Invitation, Prisma } from "@/generated/prisma/client";
 
-// Whether the link still works. Pending and failed-delivery invitations can be
-// accepted until they expire; the stored status lags until the daily job runs.
 export function effectiveStatus(invitation: Pick<Invitation, "status" | "expiresAt">): InvitationStatus {
   const open = invitation.status === "PENDING" || invitation.status === "FAILED";
   return open && invitation.expiresAt < new Date() ? "EXPIRED" : invitation.status;
@@ -26,8 +23,6 @@ const inviteLink = (token: string) => `${appUrl()}/invite?token=${token}`;
 
 export type Delivery = { delivered: boolean; previewLink?: string };
 
-// Called inside the transaction that creates the account, so an account never
-// exists without its invitation.
 export async function createInvitationRecord(tx: Tx, input: { userId: string; email: string; role: RoleName; invitedById: string }) {
   const token = newToken();
   const { invitationExpiryDays } = await getSettings();
@@ -37,8 +32,6 @@ export async function createInvitationRecord(tx: Tx, input: { userId: string; em
   return { invitationId: invitation.id, token };
 }
 
-// Sends after commit. A failed send leaves the invitation FAILED with the error
-// visible to the admin, instead of silently pretending it went out.
 export async function deliverInvitation(invitationId: string, token: string): Promise<Delivery> {
   const invitation = await db.invitation.findUniqueOrThrow({ where: { id: invitationId }, include: { user: { select: { name: true } } } });
   const settings = await getSettings();
@@ -56,7 +49,6 @@ export async function deliverInvitation(invitationId: string, token: string): Pr
       ].join("\n\n"),
     });
     await db.invitation.update({ where: { id: invitationId }, data: { status: "PENDING", sentAt: new Date(), sendCount: { increment: 1 }, lastError: null } });
-    // Outside production, when email is simulated, the inviter may copy the link.
     const preview = provider.key === "sandbox" && process.env.NODE_ENV !== "production";
     return { delivered: true, previewLink: preview ? link : undefined };
   } catch (error) {
@@ -70,21 +62,15 @@ export async function deliverInvitation(invitationId: string, token: string): Pr
 }
 
 export function deliveryMessage(delivery: Delivery, sent = "Invitation sent.") {
-  if (!delivery.delivered) return "The account was saved, but the invitation email could not be sent. Resend it from Settings → Invitations.";
+  if (!delivery.delivered) return "The account was saved, but the invitation email could not be sent. Resend it from Managers & Permissions.";
   return delivery.previewLink ? `${sent} Email is simulated here, so share this link: ${delivery.previewLink}` : sent;
 }
 
-// Admins manage every invitation. Staff with students.write may only resend
-// invitations for students they can already see.
 async function manageable(actor: Actor, id: string) {
-  const invitation = await db.invitation.findUnique({ where: { id }, include: { user: { select: { student: { select: { id: true } } } } } });
+  if (!can(actor, "users.manage")) throw new ForbiddenError();
+  const invitation = await db.invitation.findUnique({ where: { id } });
   if (!invitation) throw new NotFoundError();
-  if (can(actor, "users.manage")) return invitation;
-  const studentId = invitation.user.student?.id;
-  if (invitation.role === RoleName.STUDENT && studentId && can(actor, "students.write")) {
-    if (await db.student.findFirst({ where: { AND: [{ id: studentId }, studentScope(actor)] } })) return invitation;
-  }
-  throw new NotFoundError();
+  return invitation;
 }
 
 export async function resendInvitation(actor: Actor, id: string) {
@@ -93,7 +79,6 @@ export async function resendInvitation(actor: Actor, id: string) {
   await enforceRateLimit(`invite-resend:${id}`, 5, 3600);
   const { invitationExpiryDays } = await getSettings();
   const token = newToken();
-  // A new token replaces the old one, so earlier links stop working.
   await db.$transaction([
     db.invitation.update({
       where: { id },
@@ -106,13 +91,11 @@ export async function resendInvitation(actor: Actor, id: string) {
 }
 
 export async function revokeInvitation(actor: Actor, id: string) {
-  if (!can(actor, "users.manage")) throw new ForbiddenError();
   const invitation = await manageable(actor, id);
   if (invitation.status === "ACCEPTED") throw new ConflictError("This invitation has already been accepted. Suspend the user instead.");
   await db.$transaction([
     db.invitation.update({
       where: { id },
-      // Replacing the hash makes the old link dead even if status handling changes later.
       data: { status: "REVOKED", revokedAt: new Date(), revokedById: actor.userId, tokenHash: sha256(newToken()) },
     }),
     db.user.update({ where: { id: invitation.userId }, data: { isActive: false } }),
@@ -160,8 +143,6 @@ export async function invitationForUser(actor: Actor, userId: string) {
   return { ...invitation, effective: effectiveStatus(invitation) };
 }
 
-// ------------------------------------------------------------------ Public side
-
 export type InvitationView =
   | { state: "valid"; name: string; email: string; role: RoleName; expiresAt: Date }
   | { state: "invalid" | "expired" | "used" | "revoked" };
@@ -173,8 +154,6 @@ export const INVITATION_PROBLEMS: Record<Exclude<InvitationView["state"], "valid
   revoked: "This invitation was cancelled.",
 };
 
-// Read-only: opening the link never consumes it, so email link scanners that
-// prefetch URLs cannot use it up.
 export async function inspectInvitation(token: string): Promise<InvitationView> {
   const invitation = await db.invitation.findUnique({ where: { tokenHash: sha256(token) }, include: { user: true } });
   if (!invitation) return { state: "invalid" };
@@ -191,8 +170,6 @@ export async function isInvitationToken(token: string) {
   return (await db.invitation.count({ where: { tokenHash: sha256(token) } })) > 0;
 }
 
-// The account, email and role come from the invitation. The form supplies only
-// the password, so nobody can choose their own role or account.
 export async function acceptInvitation(token: string, password: string, ipAddress: string) {
   await enforceRateLimit(`invite-accept:${ipAddress}`, 20, 900);
   const view = await inspectInvitation(token);
@@ -200,7 +177,6 @@ export async function acceptInvitation(token: string, password: string, ipAddres
   const passwordHash = await hashPassword(password);
   const userId = await db.$transaction(async (tx) => {
     const invitation = await tx.invitation.findUniqueOrThrow({ where: { tokenHash: sha256(token) } });
-    // Conditional on the current state, so two concurrent submissions cannot both succeed.
     const { count } = await tx.invitation.updateMany({
       where: { id: invitation.id, status: { in: ["PENDING", "FAILED"] }, expiresAt: { gt: new Date() } },
       data: { status: "ACCEPTED", acceptedAt: new Date() },

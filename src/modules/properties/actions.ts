@@ -3,7 +3,7 @@ import { z } from "zod";
 import { action } from "@/lib/forms/action";
 import { checkbox, csvList, id, integer, money, optionalText, text } from "@/lib/forms/fields";
 import { IMAGE_TYPES, storeUpload } from "@/lib/uploads";
-import { BedStatus, PropertyType, RoomType } from "@/generated/prisma/enums";
+import { BedStatus, PropertyType, RoomStatus, RoomType } from "@/generated/prisma/enums";
 import * as service from "./service";
 
 const coordinate = z.coerce.number().min(-180).max(180).optional();
@@ -20,11 +20,27 @@ const property = z.object({
   latitude: coordinate,
   longitude: coordinate,
   description: optionalText(4000),
+  rentDetails: optionalText(500),
+  depositAmount: z
+    .string()
+    .optional()
+    .transform((v) => {
+      if (!v || !v.trim()) return 0;
+      const n = Number(v.replace(",", "."));
+      return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) : 0;
+    }),
   amenities: csvList,
   isListed: checkbox,
 });
 
-const room = z.object({ roomNumber: text(20), type: z.enum(RoomType), capacity: integer(1, 20), monthlyRent: money, amenities: csvList });
+const room = z.object({
+  roomNumber: text(20),
+  type: z.enum(RoomType),
+  capacity: integer(1, 20),
+  monthlyRent: money,
+  status: z.enum(RoomStatus).optional(),
+  amenities: csvList,
+});
 
 export const createProperty = action({ schema: property, permission: "properties.write" }, async (input, actor) => {
   const created = await service.createProperty(actor, input);
@@ -66,6 +82,11 @@ export const createRoom = action({ schema: room.extend({ propertyId: id }), perm
 export const updateRoom = action({ schema: room.extend({ id }), permission: "properties.write" }, async ({ id: roomId, ...input }, actor) => {
   await service.updateRoom(actor, roomId, input);
   return "Room updated.";
+});
+
+export const setRoomStatus = action({ schema: z.object({ id, status: z.enum(RoomStatus) }), permission: "properties.write" }, async (input, actor) => {
+  await service.setRoomStatus(actor, input.id, input.status);
+  return "Room status updated.";
 });
 
 export const archiveRoom = action({ schema: z.object({ id }), permission: "properties.write" }, async (input, actor) => {

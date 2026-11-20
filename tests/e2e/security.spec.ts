@@ -3,32 +3,28 @@ import { E2E_ADMIN_CODE } from "./constants";
 import { PASSWORD, signIn } from "./helpers";
 
 test("anonymous visitors are sent to sign in", async ({ page }) => {
-  for (const path of ["/admin/dashboard", "/staff/students", "/landlord/dashboard", "/student/payments", "/cleaner/tasks"]) {
+  for (const path of ["/admin/dashboard", "/manager/students", "/account"]) {
     await page.goto(path);
     await expect(page).toHaveURL(/\/login$/);
   }
 });
 
-test("a role cannot enter another role's area", async ({ page }) => {
-  await signIn(page, "student@example.com");
-  for (const path of ["/admin/dashboard", "/admin/settings/users", "/staff/students", "/landlord/dashboard", "/cleaner/tasks"]) {
+test("managers cannot reach admin routes or nonexistent staff/cleaner portals", async ({ page }) => {
+  await signIn(page, "manager@example.com");
+  for (const path of ["/admin/dashboard", "/admin/settings/users", "/admin/managers"]) {
     await page.goto(path);
-    await expect(page).toHaveURL(/\/student\/dashboard$/);
+    await expect(page).toHaveURL(/\/manager\/dashboard$/);
   }
-});
-
-test("staff cannot reach admin settings", async ({ page }) => {
-  await signIn(page, "staff@example.com");
-  await page.goto("/admin/settings/users");
-  await expect(page).toHaveURL(/\/staff\/dashboard$/);
-  await page.goto("/staff/settings");
+  await page.goto("/manager/settings");
   await expect(page.getByText("Page not found")).toBeVisible();
 });
 
-test("unknown back-office areas return 404", async ({ page }) => {
+test("unknown back-office areas and removed legacy portals return 404", async ({ page }) => {
   await signIn(page, "admin@example.com");
-  await page.goto("/nonsense/students");
-  await expect(page.getByText("Page not found")).toBeVisible();
+  for (const path of ["/nonsense/students", "/staff/dashboard", "/cleaner/tasks", "/register", "/verify-email"]) {
+    await page.goto(path);
+    await expect(page.getByText("Page not found")).toBeVisible();
+  }
 });
 
 test("admins must enter the access code; the password alone grants nothing", async ({ page, request }) => {
@@ -55,26 +51,21 @@ test("admins must enter the access code; the password alone grants nothing", asy
   expect((await request.get("/api/reports/occupancy", asPending)).status()).toBe(401);
 });
 
-test("public registration and email verification no longer exist", async ({ page }) => {
-  for (const path of ["/register", "/verify-email"]) {
-    await page.goto(path);
-    await expect(page.getByText("Page not found")).toBeVisible();
-  }
+test("login does not advertise public registration and never puts credentials in the URL", async ({ browser, page }) => {
   await page.goto("/login");
   await expect(page.getByRole("link", { name: /create account/i })).toHaveCount(0);
-});
+  await expect(page.getByRole("link", { name: /student application form/i })).toBeVisible();
 
-test("credentials never reach the URL, even before scripts have loaded", async ({ browser }) => {
   const context = await browser.newContext({ baseURL: "http://localhost:3100", javaScriptEnabled: false });
-  const page = await context.newPage();
+  const jsOff = await context.newPage();
   for (const path of ["/login", "/forgot-password"]) {
-    await page.goto(path);
-    await page.getByLabel(/^Email/).fill("admin@example.com");
-    const password = page.getByLabel(/^Password/);
+    await jsOff.goto(path);
+    await jsOff.getByLabel(/^Email/).fill("admin@example.com");
+    const password = jsOff.getByLabel(/^Password/);
     if (await password.count()) await password.fill(PASSWORD);
-    await page.getByLabel(/^Email/).press("Enter");
-    await page.waitForLoadState("load");
-    expect(new URL(page.url()).search, path).toBe("");
+    await jsOff.getByLabel(/^Email/).press("Enter");
+    await jsOff.waitForLoadState("load");
+    expect(new URL(jsOff.url()).search, path).toBe("");
   }
   await context.close();
 });
@@ -87,19 +78,13 @@ test("wrong credentials show one generic message", async ({ page }) => {
   await expect(page.getByText("Incorrect email or password.")).toBeVisible();
 });
 
-test("a landlord cannot open another landlord's property", async ({ page }) => {
-  await signIn(page, "landlord2@example.com");
-  await page.goto("/landlord/properties");
-  await page.getByRole("link", { name: "Isar Residence" }).click();
-  await page.waitForURL(/\/landlord\/properties\/.+/);
-  const own = page.url();
-  await page.context().clearCookies();
-  await signIn(page, "landlord@example.com");
-  await page.goto(own);
-  await expect(page.getByText("Page not found")).toBeVisible();
-  await expect(page.getByText("Isar Residence")).toHaveCount(0);
-  await page.goto("/landlord/properties");
-  await expect(page.getByRole("link", { name: "Isar Residence" })).toHaveCount(0);
+test("invalid or forged student and landlord portal tokens refuse access", async ({ page, request }) => {
+  for (const path of ["/student/invalid-token-123", "/landlord/invalid-token-123"]) {
+    await page.goto(path);
+    await expect(page.getByRole("heading", { name: "Link Unavailable" })).toBeVisible();
+  }
+  expect((await request.get("/api/portal/student/invalid-token-123/documents/anything/download")).status()).toBe(401);
+  expect((await request.get("/api/portal/landlord/invalid-token-123/documents/anything/download")).status()).toBe(401);
 });
 
 test("signing out from the account menu ends the session on the server", async ({ page, request }) => {
@@ -132,8 +117,6 @@ test("public endpoints reject unauthorized callers", async ({ request }) => {
   expect((await request.get("/api/cron/daily")).status()).toBe(401);
   expect((await request.get("/api/cron/daily", { headers: { authorization: "Bearer wrong" } })).status()).toBe(401);
   expect((await request.post("/api/webhooks/stripe", { data: { eventId: "x", outcome: "succeeded" } })).status()).toBe(400);
-  expect((await request.post("/api/webhooks/docusign", { data: {} })).status()).toBe(400);
-  expect((await request.post("/api/webhooks/cleaning", { data: {} })).status()).toBe(400);
   expect((await request.get("/api/documents/anything/download")).status()).toBe(401);
   expect((await request.get("/api/reports/revenue")).status()).toBe(401);
   expect((await request.get("/api/photos/property/x")).status()).toBe(401);

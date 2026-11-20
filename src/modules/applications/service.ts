@@ -6,23 +6,47 @@ import { contains, enumFilter, type ListParams } from "@/lib/list";
 import { emitEvent } from "@/lib/integrations/automation";
 import { assertCan, type Actor } from "@/lib/permissions/actor";
 import { applicationScope, propertyScope, studentScope } from "@/lib/permissions/scope";
+import { enforceRateLimit } from "@/lib/rate-limit";
+import { getSettings } from "@/lib/settings";
+import { DOCUMENT_TYPES, storeUpload } from "@/lib/uploads";
 import { notify, notifyManagers } from "@/modules/notifications/service";
-import { ApplicationStatus, RoomType, RoleName } from "@/generated/prisma/enums";
+import { ApplicationStatus, RoomType } from "@/generated/prisma/enums";
 import type { Prisma } from "@/generated/prisma/client";
 
 export type ApplicationInput = {
   propertyId?: string;
+  preferredLocation?: string;
   preferredRoom?: RoomType;
+  budget?: number;
   moveInDate?: Date;
   moveOutDate?: Date;
+  expectedDuration?: string;
   message?: string;
 };
 
-const OPEN: ApplicationStatus[] = ["DRAFT", "SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUIRED"];
+export type PublicApplicationInput = {
+  name: string;
+  email: string;
+  phone?: string;
+  dateOfBirth?: Date;
+  nationality?: string;
+  institution?: string;
+  courseOfStudy?: string;
+  studentNumber?: string;
+  addressLine?: string;
+  emergencyName?: string;
+  emergencyPhone?: string;
+  propertyId?: string;
+  preferredLocation?: string;
+  preferredRoom?: RoomType;
+  budget?: number;
+  moveInDate?: Date;
+  moveOutDate?: Date;
+  expectedDuration?: string;
+  message?: string;
+};
 
-async function userIdOfStudent(studentId: string) {
-  return (await db.student.findUniqueOrThrow({ where: { id: studentId }, select: { userId: true } })).userId;
-}
+const OPEN: ApplicationStatus[] = ["SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUIRED"];
 
 export async function listApplications(actor: Actor, params: ListParams) {
   assertCan(actor, "applications.read");
@@ -33,13 +57,13 @@ export async function listApplications(actor: Actor, params: ListParams) {
       applicationScope(actor),
       status ? { status } : {},
       propertyId ? { propertyId } : {},
-      params.q ? { OR: [{ student: { user: { name: contains(params.q) } } }, { property: { name: contains(params.q) } }] } : {},
+      params.q ? { OR: [{ student: { name: contains(params.q) } }, { student: { email: contains(params.q) } }, { property: { name: contains(params.q) } }] } : {},
     ],
   };
   const [rows, total] = await Promise.all([
     db.studentApplication.findMany({
       where,
-      include: { student: { include: { user: { select: { name: true, email: true } } } }, property: { select: { id: true, name: true } } },
+      include: { student: { select: { id: true, name: true, email: true } }, property: { select: { id: true, name: true } } },
       orderBy: params.sort === "moveIn" ? { moveInDate: params.dir } : { createdAt: params.dir },
       skip: params.skip,
       take: params.pageSize,
@@ -54,7 +78,7 @@ export async function getApplication(actor: Actor, id: string) {
   const application = await db.studentApplication.findFirst({
     where: { AND: [{ id }, applicationScope(actor)] },
     include: {
-      student: { include: { user: { select: { name: true, email: true, phone: true } }, documents: { where: { deletedAt: null, category: { in: ["STUDENT_ID", "STUDENT_APPLICATION"] } } } } },
+      student: { include: { documents: { where: { deletedAt: null, category: { in: ["STUDENT_ID", "STUDENT_APPLICATION"] } } } } },
       property: true,
       reviewedBy: { select: { name: true } },
       allocations: { orderBy: { createdAt: "desc" } },
@@ -64,82 +88,205 @@ export async function getApplication(actor: Actor, id: string) {
   return application;
 }
 
-async function resolveStudentId(actor: Actor, requested?: string) {
-  if (actor.role === RoleName.STUDENT) {
-    assertCan(actor, "applications.apply");
-    if (!actor.studentId) throw new NotFoundError();
-    return actor.studentId;
-  }
+export async function createApplicationForStudent(actor: Actor, input: ApplicationInput & { studentId: string }) {
   assertCan(actor, "applications.review");
-  const student = await db.student.findFirst({ where: { AND: [{ id: requested }, studentScope(actor)] } });
+  const student = await db.student.findFirst({ where: { AND: [{ id: input.studentId }, studentScope(actor)] } });
   if (!student) throw new DomainError("Choose a student.", { studentId: "Choose a student." });
-  return student.id;
-}
-
-export async function createApplication(actor: Actor, input: ApplicationInput & { studentId?: string }) {
-  const studentId = await resolveStudentId(actor, input.studentId);
-  const application = await db.studentApplication.create({ data: { ...input, studentId } });
-  await audit(actor, { action: "application.created", entityType: "StudentApplication", entityId: application.id });
-  return application;
-}
-
-export async function updateApplication(actor: Actor, id: string, input: ApplicationInput) {
-  const application = await db.studentApplication.findFirst({ where: { AND: [{ id }, applicationScope(actor)] } });
-  if (!application) throw new NotFoundError();
-  if (application.status !== "DRAFT" && application.status !== "ADDITIONAL_INFO_REQUIRED") {
-    throw new ConflictError("This application can no longer be edited.");
+  if (!input.propertyId) throw new DomainError("Choose a property.", { propertyId: "Choose a property." });
+  if (input.moveInDate && input.moveOutDate && input.moveOutDate <= input.moveInDate) {
+    throw new DomainError("Move-out must be after move-in.", { moveOutDate: "Must be after move-in." });
   }
-  await db.studentApplication.update({ where: { id }, data: input });
-}
-
-export async function submitApplication(actor: Actor, id: string) {
-  const application = await db.studentApplication.findFirst({ where: { AND: [{ id }, actor.role === RoleName.STUDENT ? { studentId: actor.studentId ?? "" } : { student: studentScope(actor) }] } });
-  if (!application) throw new NotFoundError();
-  if (application.status !== "DRAFT" && application.status !== "ADDITIONAL_INFO_REQUIRED") throw new ConflictError("This application has already been submitted.");
-  const missing: Record<string, string> = {};
-  if (!application.propertyId) missing.propertyId = "Choose a property.";
-  if (!application.moveInDate) missing.moveInDate = "Enter a move-in date.";
-  if (!application.moveOutDate) missing.moveOutDate = "Enter a move-out date.";
-  if (Object.keys(missing).length > 0) throw new DomainError("Complete the application before submitting.", missing);
-  if (application.moveOutDate! <= application.moveInDate!) throw new DomainError("Move-out must be after move-in.", { moveOutDate: "Must be after move-in." });
   const duplicate = await db.studentApplication.findFirst({
-    where: { id: { not: id }, studentId: application.studentId, propertyId: application.propertyId, status: { in: OPEN.filter((s) => s !== "DRAFT") } },
+    where: { studentId: student.id, propertyId: input.propertyId, status: { in: OPEN } },
   });
-  if (duplicate) throw new ConflictError("You already have an open application for this property.");
+  if (duplicate) throw new ConflictError("This student already has an open application for that property.");
 
-  await db.$transaction([
-    db.studentApplication.update({ where: { id }, data: { status: "SUBMITTED", submittedAt: new Date(), infoRequest: null } }),
-    db.student.updateMany({ where: { id: application.studentId, status: "REGISTERED" }, data: { status: "APPLICANT" } }),
-  ]);
-  await audit(actor, { action: "application.submitted", entityType: "StudentApplication", entityId: id });
+  const application = await db.$transaction(async (tx) => {
+    const created = await tx.studentApplication.create({
+      data: {
+        ...input,
+        studentId: student.id,
+        status: "SUBMITTED",
+        submittedAt: new Date(),
+      },
+    });
+    await tx.student.updateMany({ where: { id: student.id, status: "REGISTERED" }, data: { status: "APPLICANT" } });
+    await audit(actor, { action: "application.submitted", entityType: "StudentApplication", entityId: created.id }, tx);
+    return created;
+  });
+
   await notifyManagers(application.propertyId, {
     type: "application.submitted",
     title: "New accommodation application",
-    body: "A student has submitted an application for review.",
-    link: `/bo/applications/${id}`,
-    dedupeKey: `application-submitted:${id}:${application.updatedAt.getTime()}`,
+    body: `${student.name} has submitted an application for review.`,
+    link: `/bo/applications/${application.id}`,
+    dedupeKey: `application-submitted:${application.id}`,
   });
-  await emitEvent("application.submitted", { applicationId: id });
+  await emitEvent("application.submitted", { applicationId: application.id });
+  return application;
+}
+
+export async function submitPublicApplication(input: PublicApplicationInput, file: FormDataEntryValue | null, ipAddress: string) {
+  await enforceRateLimit(`public-apply:${ipAddress}`, 15, 3600);
+  const settings = await getSettings();
+  const fieldRules = new Map(settings.applicationFields.map((f) => [f.key, f]));
+
+  // Enforce admin-configured required fields dynamically on the server.
+  const requiredErrors: Record<string, string> = {};
+  const checkReq = (key: string, val: unknown) => {
+    const cfg = fieldRules.get(key);
+    if (cfg?.enabled && cfg.required && (val === undefined || val === null || val === "")) {
+      requiredErrors[key] = `${cfg.label} is required.`;
+    }
+  };
+  checkReq("name", input.name);
+  checkReq("email", input.email);
+  checkReq("phone", input.phone);
+  checkReq("dateOfBirth", input.dateOfBirth);
+  checkReq("nationality", input.nationality);
+  checkReq("institution", input.institution);
+  checkReq("courseOfStudy", input.courseOfStudy);
+  checkReq("studentNumber", input.studentNumber);
+  checkReq("addressLine", input.addressLine);
+  checkReq("emergencyName", input.emergencyName);
+  checkReq("emergencyPhone", input.emergencyPhone);
+  checkReq("propertyId", input.propertyId);
+  checkReq("preferredLocation", input.preferredLocation);
+  checkReq("budget", input.budget);
+  checkReq("moveInDate", input.moveInDate);
+  checkReq("expectedDuration", input.expectedDuration);
+  checkReq("preferredRoom", input.preferredRoom);
+  checkReq("message", input.message);
+
+  const docRule = fieldRules.get("documents");
+  const hasFile = file instanceof File && file.size > 0;
+  if (docRule?.enabled && docRule.required && !hasFile) {
+    requiredErrors.file = `${docRule.label} is required.`;
+  }
+  if (Object.keys(requiredErrors).length > 0) {
+    throw new DomainError("Please complete all required application fields.", requiredErrors);
+  }
+  if (input.moveInDate && input.moveOutDate && input.moveOutDate <= input.moveInDate) {
+    throw new DomainError("Move-out date must be after move-in date.", { moveOutDate: "Must be after move-in." });
+  }
+  if (input.propertyId) {
+    const exists = await db.property.findFirst({ where: { id: input.propertyId, isListed: true, archivedAt: null } });
+    if (!exists) throw new DomainError("Selected property is no longer available.", { propertyId: "Choose a valid property." });
+  }
+
+  const email = input.email.trim().toLowerCase();
+  const uploaded = hasFile ? await storeUpload(file, `applications/${email.replace(/[^a-z0-9]/g, "_")}`, DOCUMENT_TYPES, `public:${ipAddress}`) : null;
+
+  const { student, application } = await db.$transaction(async (tx) => {
+    // Rule 9: never duplicate student records for the same email.
+    let student = await tx.student.findUnique({ where: { email } });
+    const profilePatch = {
+      name: input.name,
+      ...(input.phone ? { phone: input.phone } : {}),
+      ...(input.dateOfBirth ? { dateOfBirth: input.dateOfBirth } : {}),
+      ...(input.nationality ? { nationality: input.nationality } : {}),
+      ...(input.institution ? { institution: input.institution } : {}),
+      ...(input.courseOfStudy ? { courseOfStudy: input.courseOfStudy } : {}),
+      ...(input.studentNumber ? { studentNumber: input.studentNumber } : {}),
+      ...(input.addressLine ? { addressLine: input.addressLine } : {}),
+      ...(input.emergencyName ? { emergencyName: input.emergencyName } : {}),
+      ...(input.emergencyPhone ? { emergencyPhone: input.emergencyPhone } : {}),
+    };
+    if (student) {
+      student = await tx.student.update({
+        where: { id: student.id },
+        data: { ...profilePatch, ...(student.status === "REGISTERED" ? { status: "APPLICANT" } : {}) },
+      });
+    } else {
+      student = await tx.student.create({
+        data: { email, status: "APPLICANT", ...profilePatch },
+      });
+    }
+
+    const openDup = await tx.studentApplication.findFirst({
+      where: { studentId: student.id, propertyId: input.propertyId ?? null, status: { in: OPEN } },
+    });
+    if (openDup) throw new ConflictError("You already have an open application on file. Our team will contact you shortly.");
+
+    const application = await tx.studentApplication.create({
+      data: {
+        studentId: student.id,
+        propertyId: input.propertyId || null,
+        preferredLocation: input.preferredLocation,
+        preferredRoom: input.preferredRoom,
+        budget: input.budget,
+        moveInDate: input.moveInDate,
+        moveOutDate: input.moveOutDate,
+        expectedDuration: input.expectedDuration,
+        message: input.message,
+        status: "SUBMITTED",
+        submittedAt: new Date(),
+      },
+    });
+
+    if (uploaded) {
+      await tx.document.create({
+        data: {
+          title: `Application Document – ${input.name}`,
+          category: "STUDENT_APPLICATION",
+          studentId: student.id,
+          propertyId: input.propertyId || null,
+          versions: { create: { ...uploaded, version: 1 } },
+        },
+      });
+    }
+
+    await tx.auditLog.create({
+      data: {
+        actorLabel: email,
+        action: "application.public_submitted",
+        entityType: "StudentApplication",
+        entityId: application.id,
+        ipAddress,
+      },
+    });
+
+    return { student, application };
+  });
+
+  await notifyManagers(application.propertyId, {
+    type: "application.submitted",
+    title: "New public student application",
+    body: `${student.name} (${student.email}) submitted an application.`,
+    link: `/bo/applications/${application.id}`,
+    dedupeKey: `application-submitted:${application.id}`,
+  });
+  await notify({
+    studentId: student.id,
+    type: "application.received",
+    title: `Application received – ${settings.organizationName}`,
+    body: `Thank you ${student.name}. Your accommodation application (${application.id.slice(-8).toUpperCase()}) has been received and is awaiting review.`,
+    dedupeKey: `application-received:${application.id}`,
+  });
+  await emitEvent("application.submitted", { applicationId: application.id });
+  return { applicationId: application.id, reference: application.id.slice(-8).toUpperCase() };
 }
 
 const TRANSITIONS: Partial<Record<ApplicationStatus, ApplicationStatus[]>> = {
-  UNDER_REVIEW: ["SUBMITTED"],
+  UNDER_REVIEW: ["SUBMITTED", "ADDITIONAL_INFO_REQUIRED"],
   ADDITIONAL_INFO_REQUIRED: ["SUBMITTED", "UNDER_REVIEW"],
-  APPROVED: ["SUBMITTED", "UNDER_REVIEW"],
-  REJECTED: ["SUBMITTED", "UNDER_REVIEW"],
+  APPROVED: ["SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUIRED"],
+  REJECTED: ["SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUIRED"],
+  MOVE_IN_READY: ["SIGNED", "ROOM_ALLOCATED", "AGREEMENT_SENT"],
 };
 
 const STUDENT_MESSAGE: Partial<Record<ApplicationStatus, [string, string]>> = {
-  UNDER_REVIEW: ["Application under review", "Your accommodation application is being reviewed."],
+  UNDER_REVIEW: ["Application under review", "Your accommodation application is being reviewed by our team."],
   ADDITIONAL_INFO_REQUIRED: ["More information needed", "We need more information to process your accommodation application."],
   APPROVED: ["Application approved", "Your accommodation application has been approved. We will allocate your room next."],
   REJECTED: ["Application unsuccessful", "Your accommodation application was not successful."],
+  MOVE_IN_READY: ["Move-in ready", "Your accommodation is ready for check-in."],
 };
 
 export async function reviewApplication(
   actor: Actor,
   id: string,
-  to: "UNDER_REVIEW" | "ADDITIONAL_INFO_REQUIRED" | "APPROVED" | "REJECTED",
+  to: "UNDER_REVIEW" | "ADDITIONAL_INFO_REQUIRED" | "APPROVED" | "REJECTED" | "MOVE_IN_READY",
   note?: string,
 ) {
   assertCan(actor, "applications.review");
@@ -148,7 +295,6 @@ export async function reviewApplication(
   if (to === "ADDITIONAL_INFO_REQUIRED" && !note) throw new DomainError("Say what information is needed.", { note: "Say what information is needed." });
 
   await db.$transaction(async (tx) => {
-    // Conditional on the current status, so two reviewers cannot both decide.
     const { count } = await tx.studentApplication.updateMany({
       where: { id, status: { in: TRANSITIONS[to]! } },
       data: {
@@ -160,16 +306,16 @@ export async function reviewApplication(
     });
     if (count === 0) throw new ConflictError("This application has changed. Refresh and try again.");
     if (to === "APPROVED") await tx.student.update({ where: { id: application.studentId }, data: { status: "APPROVED" } });
+    if (to === "MOVE_IN_READY") await tx.student.update({ where: { id: application.studentId }, data: { status: "MOVE_IN_READY" } });
     await audit(actor, { action: `application.${to.toLowerCase()}`, entityType: "StudentApplication", entityId: id }, tx);
   });
 
   const [title, body] = STUDENT_MESSAGE[to]!;
   await notify({
-    userId: await userIdOfStudent(application.studentId),
+    studentId: application.studentId,
     type: `application.${to.toLowerCase()}`,
     title,
     body: note ? `${body}\n\n${note}` : body,
-    link: `/student/applications/${id}`,
     dedupeKey: `application:${id}:${to}:${application.updatedAt.getTime()}`,
   });
 }
@@ -189,6 +335,7 @@ export async function bulkStartReview(actor: Actor, ids: string[]) {
 }
 
 export async function cancelApplication(actor: Actor, id: string) {
+  assertCan(actor, "applications.review");
   const application = await db.studentApplication.findFirst({ where: { AND: [{ id }, applicationScope(actor)] } });
   if (!application) throw new NotFoundError();
   const { count } = await db.studentApplication.updateMany({ where: { id, status: { in: OPEN } }, data: { status: "CANCELLED" } });
@@ -196,16 +343,15 @@ export async function cancelApplication(actor: Actor, id: string) {
   await audit(actor, { action: "application.cancelled", entityType: "StudentApplication", entityId: id });
 }
 
-// Approved applications not yet allocated, for the allocation form.
 export async function allocatableApplications(actor: Actor) {
   assertCan(actor, "allocations.write");
   return db.studentApplication.findMany({
     where: {
       status: "APPROVED",
-      property: propertyScope(actor),
+      OR: [{ property: propertyScope(actor) }, { propertyId: null }],
       allocations: { none: { status: { in: ["RESERVED", "ACTIVE"] } } },
     },
-    include: { student: { include: { user: { select: { name: true } } } }, property: { select: { id: true, name: true } } },
+    include: { student: { select: { id: true, name: true } }, property: { select: { id: true, name: true } } },
     orderBy: { decidedAt: "asc" },
   });
 }

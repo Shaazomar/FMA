@@ -11,10 +11,7 @@ datasource db {
 
 enum RoleName {
   ADMIN
-  STAFF
-  LANDLORD
-  STUDENT
-  CLEANER
+  MANAGER
 }
 
 enum AuthTokenType {
@@ -31,22 +28,32 @@ enum InvitationStatus {
   FAILED
 }
 
+enum AccessSubjectType {
+  STUDENT
+  LANDLORD
+}
+
 enum StudentStatus {
   REGISTERED
   APPLICANT
   APPROVED
   ALLOCATED
+  MOVE_IN_READY
   ACTIVE
   FORMER
 }
 
 enum ApplicationStatus {
-  DRAFT
   SUBMITTED
   UNDER_REVIEW
   ADDITIONAL_INFO_REQUIRED
   APPROVED
   REJECTED
+  ROOM_ALLOCATED
+  AGREEMENT_SENT
+  SIGNED
+  MOVE_IN_READY
+  ACTIVE
   CANCELLED
 }
 
@@ -65,6 +72,14 @@ enum RoomType {
   ENSUITE
   STUDIO
   SHARED
+}
+
+enum RoomStatus {
+  AVAILABLE
+  RESERVED
+  OCCUPIED
+  MAINTENANCE
+  UNAVAILABLE
 }
 
 enum BedStatus {
@@ -86,6 +101,14 @@ enum AgreementStatus {
   TERMINATED
 }
 
+enum ContractType {
+  STUDENT_ACCOMMODATION
+  LANDLORD_AGREEMENT
+  CHECK_IN_FORM
+  CHECK_OUT_FORM
+  OTHER
+}
+
 enum ContractStatus {
   DRAFT
   SENT
@@ -94,6 +117,25 @@ enum ContractStatus {
   SIGNED
   EXPIRED
   CANCELLED
+}
+
+enum SignerType {
+  STUDENT
+  LANDLORD
+}
+
+enum SignatureStatus {
+  PENDING
+  SIGNED
+  DECLINED
+}
+
+enum DepositStatus {
+  PENDING
+  HELD
+  PARTIALLY_REFUNDED
+  REFUNDED
+  FORFEITED
 }
 
 enum InvoiceStatus {
@@ -135,18 +177,25 @@ enum TransactionStatus {
   EXPIRED
 }
 
+enum CleaningFrequency {
+  ONCE
+  WEEKLY
+  BIWEEKLY
+  MONTHLY
+}
+
 enum CleaningStatus {
+  SCHEDULED
   ASSIGNED
-  ACCEPTED
-  IN_PROGRESS
   COMPLETED
-  REJECTED
-  REQUIRES_ATTENTION
+  VERIFIED
+  MISSED
 }
 
 enum PhotoStage {
   BEFORE
   AFTER
+  INSPECTION
 }
 
 enum MaintenanceCategory {
@@ -167,11 +216,9 @@ enum MaintenancePriority {
 }
 
 enum MaintenanceStatus {
-  SUBMITTED
-  UNDER_REVIEW
-  ASSIGNED
+  REPORTED
+  REVIEWED
   IN_PROGRESS
-  WAITING_FOR_PARTS
   RESOLVED
   CLOSED
 }
@@ -193,9 +240,12 @@ enum DocumentCategory {
   STUDENT_APPLICATION
   RENTAL_AGREEMENT
   LANDLORD_AGREEMENT
+  CHECK_IN_FORM
+  CHECK_OUT_FORM
   PROPERTY
   PAYMENT_RECEIPT
   MAINTENANCE
+  OTHER
 }
 
 enum NotificationChannel {
@@ -224,7 +274,7 @@ enum JobStatus {
   FAILED
 }
 
-// ---------------------------------------------------------------- Identity
+// ---------------------------------------------------------------- Identity (Admin & Manager only)
 
 model User {
   id              String    @id @default(cuid())
@@ -240,25 +290,30 @@ model User {
   updatedAt       DateTime  @updatedAt @db.Timestamptz(3)
 
   roles                 UserRole[]
+  managerPermissions    ManagerPermissions[]
   sessions              Session[]
   authTokens            AuthToken[]
-  student               Student?
-  landlord              Landlord?
   propertyAssignments   StaffPropertyAssignment[]
   notifications         Notification[]
   auditLogs             AuditLog[]
-  cleaningTasks         CleaningTask[]            @relation("CleanerTasks")
   createdCleaningTasks  CleaningTask[]            @relation("CleaningCreator")
+  verifiedCleaningTasks CleaningTask[]            @relation("CleaningVerifier")
+  createdCleaningScheds CleaningSchedule[]
   reportedMaintenance   MaintenanceRequest[]
   maintenanceEvents     MaintenanceEvent[]
   invitation            Invitation?               @relation("InvitationUser")
   sentInvitations       Invitation[]              @relation("InvitationSender")
   revokedInvitations    Invitation[]              @relation("InvitationRevoker")
+  createdAccessTokens   AccessToken[]             @relation("AccessTokenCreator")
+  revokedAccessTokens   AccessToken[]             @relation("AccessTokenRevoker")
   reviewedApplications  StudentApplication[]
   createdAllocations    RoomAllocation[]
   recordedPayments      Payment[]
   initiatedTransactions PaymentTransaction[]
   uploadedVersions      DocumentVersion[]
+  createdTemplates      DocumentTemplate[]
+  conductedCheckIns     CheckIn[]
+  conductedCheckOuts    CheckOut[]
 
   @@index([isActive])
 }
@@ -277,7 +332,8 @@ model Permission {
   key         String  @unique
   description String?
 
-  roles RolePermission[]
+  roles              RolePermission[]
+  managerPermissions ManagerPermissions[]
 }
 
 model UserRole {
@@ -303,19 +359,30 @@ model RolePermission {
   @@index([permissionId])
 }
 
+model ManagerPermissions {
+  userId       String
+  permissionId String
+  granted      Boolean  @default(true)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([userId, permissionId])
+  @@index([permissionId])
+}
+
 model Session {
-  id         String   @id @default(cuid())
-  userId     String
-  tokenHash  String   @unique
-  expiresAt  DateTime @db.Timestamptz(3)
-  lastSeenAt DateTime @default(now()) @db.Timestamptz(3)
-  ipAddress  String?
-  userAgent  String?
-  // Admin sessions only: set once the Admin Access Code is verified. The key is a
-  // fingerprint of the configured code, so changing the code forces re-verification.
+  id               String    @id @default(cuid())
+  userId           String
+  tokenHash        String    @unique
+  expiresAt        DateTime  @db.Timestamptz(3)
+  lastSeenAt       DateTime  @default(now()) @db.Timestamptz(3)
+  ipAddress        String?
+  userAgent        String?
   accessVerifiedAt DateTime? @db.Timestamptz(3)
   accessCodeKey    String?
-  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -337,9 +404,6 @@ model AuthToken {
   @@index([userId, type])
 }
 
-// One invitation per pre-provisioned account. The account exists from invite
-// time, with no password, so landlords can own properties and staff can attach
-// applications before the person accepts. Only the token's SHA-256 is stored.
 model Invitation {
   id          String           @id @default(cuid())
   userId      String           @unique
@@ -365,61 +429,126 @@ model Invitation {
   @@index([status, expiresAt])
 }
 
-// ---------------------------------------------------------------- People
+// ---------------------------------------------------------------- Unique Link Access
+
+model AccessToken {
+  id             String            @id @default(cuid())
+  subjectType    AccessSubjectType
+  studentId      String?
+  landlordId     String?
+  tokenHash      String            @unique
+  expiresAt      DateTime          @db.Timestamptz(3)
+  revokedAt      DateTime?         @db.Timestamptz(3)
+  revokedById    String?
+  lastAccessedAt DateTime?         @db.Timestamptz(3)
+  accessCount    Int               @default(0)
+  sentAt         DateTime?         @db.Timestamptz(3)
+  createdById    String?
+  createdAt      DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime          @updatedAt @db.Timestamptz(3)
+
+  student       Student?             @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  landlord      Landlord?            @relation(fields: [landlordId], references: [id], onDelete: Cascade)
+  createdBy     User?                @relation("AccessTokenCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  revokedBy     User?                @relation("AccessTokenRevoker", fields: [revokedById], references: [id], onDelete: SetNull)
+  verifications PortalVerification[]
+  auditLogs     AuditLog[]
+
+  @@index([studentId, revokedAt])
+  @@index([landlordId, revokedAt])
+  @@index([expiresAt])
+}
+
+model PortalVerification {
+  id            String    @id @default(cuid())
+  accessTokenId String
+  purpose       String
+  codeHash      String
+  attempts      Int       @default(0)
+  expiresAt     DateTime  @db.Timestamptz(3)
+  verifiedAt    DateTime? @db.Timestamptz(3)
+  usedAt        DateTime? @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+
+  accessToken AccessToken @relation(fields: [accessTokenId], references: [id], onDelete: Cascade)
+
+  @@index([accessTokenId, purpose])
+}
+
+// ---------------------------------------------------------------- People (No logins)
 
 model Student {
-  id             String        @id @default(cuid())
-  userId         String        @unique
-  status         StudentStatus @default(REGISTERED)
-  dateOfBirth    DateTime?     @db.Date
-  nationality    String?
-  addressLine    String?
-  city           String?
-  postcode       String?
-  country        String?
-  institution    String?
-  courseOfStudy  String?
-  studentNumber  String?
-  emergencyName  String?
-  emergencyPhone String?
+  id                String        @id @default(cuid())
+  name              String
+  email             String        @unique
+  phone             String?
+  whatsappOptIn     Boolean       @default(false)
+  status            StudentStatus @default(REGISTERED)
+  dateOfBirth       DateTime?     @db.Date
+  nationality       String?
+  addressLine       String?
+  city              String?
+  postcode          String?
+  country           String?
+  institution       String?
+  courseOfStudy     String?
+  studentNumber     String?
+  emergencyName     String?
+  emergencyPhone    String?
   emergencyRelation String?
-  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime      @updatedAt @db.Timestamptz(3)
+  notes             String?
+  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
 
-  user         User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
-  applications StudentApplication[]
-  allocations  RoomAllocation[]
-  agreements   RentalAgreement[]
-  contracts    Contract[]
-  schedules    RentSchedule[]
-  invoices     Invoice[]
-  payments     Payment[]
-  maintenance  MaintenanceRequest[]
-  documents    Document[]
+  accessTokens      AccessToken[]
+  applications      StudentApplication[]
+  allocations       RoomAllocation[]
+  agreements        RentalAgreement[]
+  contracts         Contract[]
+  signatures        Signature[]
+  schedules         RentSchedule[]
+  invoices          Invoice[]
+  payments          Payment[]
+  deposits          Deposit[]
+  cleaningSchedules CleaningSchedule[]
+  cleaningTasks     CleaningTask[]
+  maintenance       MaintenanceRequest[]
+  documents         Document[]
+  checkIns          CheckIn[]
+  checkOuts         CheckOut[]
+  notifications     Notification[]
 
   @@index([status])
+  @@index([name])
 }
 
 model Landlord {
-  id          String    @id @default(cuid())
-  userId      String?   @unique
-  companyName String?
-  contactName String
-  email       String
-  phone       String?
-  addressLine String?
-  city        String?
-  postcode    String?
-  country     String?
-  taxNumber   String?
-  notes       String?
-  archivedAt  DateTime? @db.Timestamptz(3)
-  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
-  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
+  id                String    @id @default(cuid())
+  companyName       String?
+  contactName       String
+  email             String    @unique
+  phone             String?
+  addressLine       String?
+  city              String?
+  postcode          String?
+  country           String?
+  taxNumber         String?
+  bankName          String?
+  bankAccountHolder String?
+  bankIban          String?
+  bankBic           String?
+  paymentNotes      String?
+  notes             String?
+  archivedAt        DateTime? @db.Timestamptz(3)
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
 
-  user       User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
-  properties Property[]
-  documents  Document[]
+  accessTokens  AccessToken[]
+  properties    Property[]
+  contracts     Contract[]
+  signatures    Signature[]
+  documents     Document[]
+  notifications Notification[]
 
   @@index([archivedAt])
 }
@@ -439,34 +568,41 @@ model StaffPropertyAssignment {
 // ---------------------------------------------------------------- Property
 
 model Property {
-  id           String       @id @default(cuid())
-  landlordId   String
-  name         String
-  type         PropertyType
-  addressLine1 String
-  addressLine2 String?
-  city         String
-  postcode     String
-  country      String
-  latitude     Decimal?     @db.Decimal(9, 6)
-  longitude    Decimal?     @db.Decimal(9, 6)
-  description  String?
-  amenities    String[]
-  isListed     Boolean      @default(true)
-  archivedAt   DateTime?    @db.Timestamptz(3)
-  createdAt    DateTime     @default(now()) @db.Timestamptz(3)
-  updatedAt    DateTime     @updatedAt @db.Timestamptz(3)
+  id            String       @id @default(cuid())
+  landlordId    String
+  name          String
+  type          PropertyType
+  addressLine1  String
+  addressLine2  String?
+  city          String
+  postcode      String
+  country       String
+  latitude      Decimal?     @db.Decimal(9, 6)
+  longitude     Decimal?     @db.Decimal(9, 6)
+  description   String?
+  rentDetails   String?
+  depositAmount Int          @default(0)
+  amenities     String[]
+  isListed      Boolean      @default(true)
+  archivedAt    DateTime?    @db.Timestamptz(3)
+  createdAt     DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime     @updatedAt @db.Timestamptz(3)
 
-  landlord      Landlord                  @relation(fields: [landlordId], references: [id], onDelete: Restrict)
-  staff         StaffPropertyAssignment[]
-  images        PropertyImage[]
-  rooms         Room[]
-  applications  StudentApplication[]
-  agreements    RentalAgreement[]
-  invoices      Invoice[]
-  cleaningTasks CleaningTask[]
-  maintenance   MaintenanceRequest[]
-  documents     Document[]
+  landlord          Landlord                  @relation(fields: [landlordId], references: [id], onDelete: Restrict)
+  staff             StaffPropertyAssignment[]
+  images            PropertyImage[]
+  rooms             Room[]
+  applications      StudentApplication[]
+  agreements        RentalAgreement[]
+  contracts         Contract[]
+  invoices          Invoice[]
+  deposits          Deposit[]
+  cleaningSchedules CleaningSchedule[]
+  cleaningTasks     CleaningTask[]
+  maintenance       MaintenanceRequest[]
+  documents         Document[]
+  checkIns          CheckIn[]
+  checkOuts         CheckOut[]
 
   @@index([landlordId])
   @@index([archivedAt, isListed])
@@ -487,24 +623,29 @@ model PropertyImage {
 }
 
 model Room {
-  id          String    @id @default(cuid())
+  id          String     @id @default(cuid())
   propertyId  String
   roomNumber  String
   type        RoomType
   capacity    Int
   monthlyRent Int
+  status      RoomStatus @default(AVAILABLE)
   amenities   String[]
-  archivedAt  DateTime? @db.Timestamptz(3)
-  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
-  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
+  archivedAt  DateTime?  @db.Timestamptz(3)
+  createdAt   DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime   @updatedAt @db.Timestamptz(3)
 
-  property    Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  beds        Bed[]
-  cleaning    CleaningTask[]
-  maintenance MaintenanceRequest[]
+  property          Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  beds              Bed[]
+  cleaningSchedules CleaningSchedule[]
+  cleaning          CleaningTask[]
+  maintenance       MaintenanceRequest[]
+  checkIns          CheckIn[]
+  checkOuts         CheckOut[]
 
   @@unique([propertyId, roomNumber])
   @@index([archivedAt])
+  @@index([status])
 }
 
 model Bed {
@@ -517,6 +658,8 @@ model Bed {
 
   room        Room             @relation(fields: [roomId], references: [id], onDelete: Cascade)
   allocations RoomAllocation[]
+  checkIns    CheckIn[]
+  checkOuts   CheckOut[]
 
   @@unique([roomId, label])
 }
@@ -524,21 +667,25 @@ model Bed {
 // ---------------------------------------------------------------- Lifecycle
 
 model StudentApplication {
-  id              String            @id @default(cuid())
-  studentId       String
-  propertyId      String?
-  preferredRoom   RoomType?
-  moveInDate      DateTime?         @db.Date
-  moveOutDate     DateTime?         @db.Date
-  message         String?
-  status          ApplicationStatus @default(DRAFT)
-  infoRequest     String?
-  decisionNote    String?
-  reviewedById    String?
-  submittedAt     DateTime?         @db.Timestamptz(3)
-  decidedAt       DateTime?         @db.Timestamptz(3)
-  createdAt       DateTime          @default(now()) @db.Timestamptz(3)
-  updatedAt       DateTime          @updatedAt @db.Timestamptz(3)
+  id                String            @id @default(cuid())
+  studentId         String
+  propertyId        String?
+  preferredLocation String?
+  preferredRoom     RoomType?
+  budget            Int?
+  moveInDate        DateTime?         @db.Date
+  moveOutDate       DateTime?         @db.Date
+  expectedDuration  String?
+  message           String?
+  formData          Json?
+  status            ApplicationStatus @default(SUBMITTED)
+  infoRequest       String?
+  decisionNote      String?
+  reviewedById      String?
+  submittedAt       DateTime?         @db.Timestamptz(3)
+  decidedAt         DateTime?         @db.Timestamptz(3)
+  createdAt         DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime          @updatedAt @db.Timestamptz(3)
 
   student     Student          @relation(fields: [studentId], references: [id], onDelete: Restrict)
   property    Property?        @relation(fields: [propertyId], references: [id], onDelete: Restrict)
@@ -567,6 +714,8 @@ model RoomAllocation {
   application StudentApplication? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
   createdBy   User?               @relation(fields: [createdById], references: [id], onDelete: SetNull)
   agreement   RentalAgreement?
+  checkIn     CheckIn?
+  checkOut    CheckOut?
 
   @@index([studentId, status])
   @@index([bedId, status])
@@ -594,15 +743,42 @@ model RentalAgreement {
   property   Property       @relation(fields: [propertyId], references: [id], onDelete: Restrict)
   contracts  Contract[]
   schedule   RentSchedule?
+  deposit    Deposit?
 
   @@index([studentId])
   @@index([propertyId, status])
 }
 
+model DocumentTemplate {
+  id          String           @id @default(cuid())
+  name        String
+  category    DocumentCategory
+  description String?
+  storageKey  String?
+  fileName    String?
+  bodyText    String?
+  isActive    Boolean          @default(true)
+  createdById String?
+  createdAt   DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime         @updatedAt @db.Timestamptz(3)
+
+  createdBy User?      @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  contracts Contract[]
+
+  @@index([category, isActive])
+}
+
 model Contract {
   id                String         @id @default(cuid())
-  rentalAgreementId String
-  studentId         String
+  reference         String?        @unique
+  type              ContractType   @default(STUDENT_ACCOMMODATION)
+  title             String         @default("Rental Agreement")
+  rentalAgreementId String?
+  studentId         String?
+  landlordId        String?
+  propertyId        String?
+  templateId        String?
+  terms             String?
   status            ContractStatus @default(DRAFT)
   envelopeId        String?        @unique
   sentAt            DateTime?      @db.Timestamptz(3)
@@ -612,17 +788,80 @@ model Contract {
   createdAt         DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
 
-  agreement RentalAgreement @relation(fields: [rentalAgreementId], references: [id], onDelete: Restrict)
-  student   Student         @relation(fields: [studentId], references: [id], onDelete: Restrict)
-  documents Document[]
+  agreement  RentalAgreement?  @relation(fields: [rentalAgreementId], references: [id], onDelete: Restrict)
+  student    Student?          @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  landlord   Landlord?         @relation(fields: [landlordId], references: [id], onDelete: Restrict)
+  property   Property?         @relation(fields: [propertyId], references: [id], onDelete: SetNull)
+  template   DocumentTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  documents  Document[]
+  signatures Signature[]
 
   @@index([rentalAgreementId])
   @@index([studentId, status])
+  @@index([landlordId, status])
   @@index([status, expiresAt])
+}
+
+model Signature {
+  id                 String          @id @default(cuid())
+  contractId         String
+  documentId         String?
+  signerType         SignerType
+  studentId          String?
+  landlordId         String?
+  signerName         String
+  signerEmail        String
+  status             SignatureStatus @default(PENDING)
+  signatureText      String?
+  signatureImageKey  String?
+  verificationMethod String          @default("EMAIL_OTP")
+  verifiedAt         DateTime?       @db.Timestamptz(3)
+  signedAt           DateTime?       @db.Timestamptz(3)
+  ipAddress          String?
+  userAgent          String?
+  documentSha256     String?
+  certificateJson    Json?
+  createdAt          DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime        @updatedAt @db.Timestamptz(3)
+
+  contract Contract  @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  document Document? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  student  Student?  @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  landlord Landlord? @relation(fields: [landlordId], references: [id], onDelete: SetNull)
+
+  @@index([contractId, status])
+  @@index([studentId])
+  @@index([landlordId])
 }
 
 // ---------------------------------------------------------------- Finance
 // Amounts are integer minor units (cents). Never floats.
+
+model Deposit {
+  id                String        @id @default(cuid())
+  rentalAgreementId String        @unique
+  studentId         String
+  propertyId        String
+  amount            Int
+  amountPaid        Int           @default(0)
+  deductions        Int           @default(0)
+  refundedAmount    Int           @default(0)
+  currency          String        @default("EUR")
+  status            DepositStatus @default(PENDING)
+  paidAt            DateTime?     @db.Timestamptz(3)
+  settledAt         DateTime?     @db.Timestamptz(3)
+  deductionNotes    String?
+  refundReference   String?
+  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
+
+  agreement RentalAgreement @relation(fields: [rentalAgreementId], references: [id], onDelete: Restrict)
+  student   Student         @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  property  Property        @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([studentId, status])
+  @@index([propertyId, status])
+}
 
 model RentSchedule {
   id                String   @id @default(cuid())
@@ -730,33 +969,63 @@ model Payment {
 
 // ---------------------------------------------------------------- Operations
 
-model CleaningTask {
-  id            String         @id @default(cuid())
-  propertyId    String
-  roomId        String?
-  assignedToId  String
-  createdById   String?
-  title         String
-  instructions  String?
-  scheduledFor  DateTime       @db.Timestamptz(3)
-  status        CleaningStatus @default(ASSIGNED)
-  completionNote String?
-  problemReport String?
-  externalRef   String?
-  acceptedAt    DateTime?      @db.Timestamptz(3)
-  startedAt     DateTime?      @db.Timestamptz(3)
-  completedAt   DateTime?      @db.Timestamptz(3)
-  createdAt     DateTime       @default(now()) @db.Timestamptz(3)
-  updatedAt     DateTime       @updatedAt @db.Timestamptz(3)
+model CleaningSchedule {
+  id           String            @id @default(cuid())
+  propertyId   String
+  roomId       String?
+  studentId    String?
+  title        String
+  instructions String?
+  frequency    CleaningFrequency @default(WEEKLY)
+  nextDueAt    DateTime          @db.Timestamptz(3)
+  checklist    String[]
+  isActive     Boolean           @default(true)
+  createdById  String?
+  createdAt    DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime          @updatedAt @db.Timestamptz(3)
 
+  property  Property       @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  room      Room?          @relation(fields: [roomId], references: [id], onDelete: SetNull)
+  student   Student?       @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  createdBy User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  tasks     CleaningTask[]
+
+  @@index([propertyId, isActive])
+  @@index([studentId])
+  @@index([nextDueAt])
+}
+
+model CleaningTask {
+  id               String         @id @default(cuid())
+  scheduleId       String?
+  propertyId       String
+  roomId           String?
+  studentId        String?
+  createdById      String?
+  verifiedById     String?
+  title            String
+  instructions     String?
+  scheduledFor     DateTime       @db.Timestamptz(3)
+  status           CleaningStatus @default(SCHEDULED)
+  completionNote   String?
+  problemReport    String?
+  verificationNote String?
+  missedReason     String?
+  completedAt      DateTime?      @db.Timestamptz(3)
+  verifiedAt       DateTime?      @db.Timestamptz(3)
+  createdAt        DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime       @updatedAt @db.Timestamptz(3)
+
+  schedule   CleaningSchedule?   @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
   property   Property            @relation(fields: [propertyId], references: [id], onDelete: Restrict)
   room       Room?               @relation(fields: [roomId], references: [id], onDelete: SetNull)
-  assignedTo User                @relation("CleanerTasks", fields: [assignedToId], references: [id], onDelete: Restrict)
+  student    Student?            @relation(fields: [studentId], references: [id], onDelete: SetNull)
   createdBy  User?               @relation("CleaningCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  verifiedBy User?               @relation("CleaningVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
   checklist  CleaningChecklist[]
   photos     CleaningPhoto[]
 
-  @@index([assignedToId, status])
+  @@index([studentId, status])
   @@index([propertyId, status])
   @@index([scheduledFor])
 }
@@ -795,7 +1064,7 @@ model MaintenanceRequest {
   title        String
   description  String
   priority     MaintenancePriority @default(MEDIUM)
-  status       MaintenanceStatus   @default(SUBMITTED)
+  status       MaintenanceStatus   @default(REPORTED)
   resolvedAt   DateTime?           @db.Timestamptz(3)
   closedAt     DateTime?           @db.Timestamptz(3)
   createdAt    DateTime            @default(now()) @db.Timestamptz(3)
@@ -855,6 +1124,90 @@ model MaintenanceEvent {
   @@index([requestId, createdAt])
 }
 
+// ---------------------------------------------------------------- Check-in / Check-out
+
+model CheckIn {
+  id                    String    @id @default(cuid())
+  allocationId          String    @unique
+  studentId             String
+  propertyId            String
+  roomId                String
+  bedId                 String
+  checkInDate           DateTime  @db.Date
+  inventory             Json      @default("[]")
+  roomCondition         String
+  depositConfirmed      Boolean   @default(false)
+  signedDocsVerified    Boolean   @default(false)
+  acknowledgedByStudent Boolean   @default(false)
+  acknowledgedAt        DateTime? @db.Timestamptz(3)
+  acknowledgementNote   String?
+  notes                 String?
+  conductedById         String?
+  createdAt             DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime  @updatedAt @db.Timestamptz(3)
+
+  allocation  RoomAllocation    @relation(fields: [allocationId], references: [id], onDelete: Restrict)
+  student     Student           @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  property    Property          @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  room        Room              @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  bed         Bed               @relation(fields: [bedId], references: [id], onDelete: Restrict)
+  conductedBy User?             @relation(fields: [conductedById], references: [id], onDelete: SetNull)
+  photos      InspectionPhoto[]
+
+  @@index([studentId])
+  @@index([propertyId, checkInDate])
+}
+
+model CheckOut {
+  id                    String    @id @default(cuid())
+  allocationId          String    @unique
+  studentId             String
+  propertyId            String
+  roomId                String
+  bedId                 String
+  checkOutDate          DateTime  @db.Date
+  roomInspection        String
+  inventoryVerification Json      @default("[]")
+  damages               String?
+  damageCost            Int       @default(0)
+  cleaningVerified      Boolean   @default(false)
+  cleaningNotes         String?
+  depositDeductions     Int       @default(0)
+  refundAmount          Int       @default(0)
+  settlementNotes       String?
+  roomStatusAfter       RoomStatus @default(AVAILABLE)
+  completedAt           DateTime? @db.Timestamptz(3)
+  conductedById         String?
+  createdAt             DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime  @updatedAt @db.Timestamptz(3)
+
+  allocation  RoomAllocation    @relation(fields: [allocationId], references: [id], onDelete: Restrict)
+  student     Student           @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  property    Property          @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  room        Room              @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  bed         Bed               @relation(fields: [bedId], references: [id], onDelete: Restrict)
+  conductedBy User?             @relation(fields: [conductedById], references: [id], onDelete: SetNull)
+  photos      InspectionPhoto[]
+
+  @@index([studentId])
+  @@index([propertyId, checkOutDate])
+}
+
+model InspectionPhoto {
+  id         String   @id @default(cuid())
+  checkInId  String?
+  checkOutId String?
+  storageKey String
+  caption    String?
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  checkIn  CheckIn?  @relation(fields: [checkInId], references: [id], onDelete: Cascade)
+  checkOut CheckOut? @relation(fields: [checkOutId], references: [id], onDelete: Cascade)
+
+  @@index([checkInId])
+  @@index([checkOutId])
+}
+
 // ---------------------------------------------------------------- Documents
 
 model Document {
@@ -881,6 +1234,7 @@ model Document {
   payment     Payment?            @relation(fields: [paymentId], references: [id], onDelete: SetNull)
   maintenance MaintenanceRequest? @relation(fields: [maintenanceRequestId], references: [id], onDelete: SetNull)
   versions    DocumentVersion[]
+  signatures  Signature[]
 
   @@index([studentId])
   @@index([landlordId])
@@ -911,7 +1265,9 @@ model DocumentVersion {
 
 model Notification {
   id            String              @id @default(cuid())
-  userId        String
+  userId        String?
+  studentId     String?
+  landlordId    String?
   channel       NotificationChannel
   type          String
   title         String
@@ -926,40 +1282,49 @@ model Notification {
   sentAt        DateTime?           @db.Timestamptz(3)
   createdAt     DateTime            @default(now()) @db.Timestamptz(3)
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user     User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  student  Student?  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  landlord Landlord? @relation(fields: [landlordId], references: [id], onDelete: Cascade)
 
   @@unique([userId, channel, dedupeKey])
+  @@unique([studentId, channel, dedupeKey])
+  @@unique([landlordId, channel, dedupeKey])
   @@index([userId, channel, readAt])
+  @@index([studentId, channel, readAt])
+  @@index([landlordId, channel, readAt])
   @@index([status, nextAttemptAt])
 }
 
 model AuditLog {
-  id         String   @id @default(cuid())
-  actorId    String?
-  actorLabel String
-  action     String
-  entityType String
-  entityId   String?
-  metadata   Json?
-  ipAddress  String?
-  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  id            String   @id @default(cuid())
+  actorId       String?
+  accessTokenId String?
+  actorLabel    String
+  action        String
+  entityType    String
+  entityId      String?
+  metadata      Json?
+  ipAddress     String?
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
 
-  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actor       User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  accessToken AccessToken? @relation(fields: [accessTokenId], references: [id], onDelete: SetNull)
 
   @@index([entityType, entityId])
   @@index([actorId])
+  @@index([accessTokenId])
   @@index([createdAt])
 }
 
 model IntegrationConfiguration {
-  id        String   @id @default(cuid())
-  provider  String   @unique
-  isEnabled Boolean  @default(true)
-  config    Json     @default("{}")
+  id          String    @id @default(cuid())
+  provider    String    @unique
+  isEnabled   Boolean   @default(true)
+  config      Json      @default("{}")
   lastEventAt DateTime? @db.Timestamptz(3)
-  lastError String?
-  createdAt DateTime @default(now()) @db.Timestamptz(3)
-  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+  lastError   String?
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
 }
 
 model WebhookEvent {

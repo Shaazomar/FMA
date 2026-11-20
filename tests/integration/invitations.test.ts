@@ -3,12 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadActor } from "@/lib/auth/actor";
 import { sha256 } from "@/lib/auth/crypto";
 import { db } from "@/lib/database/client";
-import { ConflictError, ForbiddenError, NotFoundError } from "@/lib/errors";
+import { ConflictError, ForbiddenError } from "@/lib/errors";
 import { parseList } from "@/lib/list";
 import { authenticate } from "@/modules/auth/service";
 import { acceptInvitation, expireInvitations, inspectInvitation, listInvitations, resendInvitation, revokeInvitation } from "@/modules/invitations/service";
 import { createLandlord } from "@/modules/landlords/service";
-import { createStudent, getStudent } from "@/modules/students/service";
+import { createStudent } from "@/modules/students/service";
 import { createUser, revokeSessions } from "@/modules/users/service";
 import { makeActor, makeWorld, resetDatabase } from "../helpers";
 
@@ -30,17 +30,17 @@ describe("invitations", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("binds the account, role and resources at invite time; acceptance only sets a password", async () => {
-    const { delivery } = await createUser(w.admin, { name: "New Cleaner", email: "cleaner.new@test.local", role: "CLEANER" });
+  it("binds the account and MANAGER role at invite time; acceptance only sets a password", async () => {
+    const { delivery } = await createUser(w.admin, { name: "New Manager", email: "manager.new@test.local", role: "MANAGER" });
     expect(delivery.delivered).toBe(true);
-    const token = linkFor("cleaner.new@test.local");
+    const token = linkFor("manager.new@test.local");
     expect(await db.invitation.count({ where: { tokenHash: token } })).toBe(0);
-    expect(await inspectInvitation(token)).toMatchObject({ state: "valid", email: "cleaner.new@test.local", role: "CLEANER" });
+    expect(await inspectInvitation(token)).toMatchObject({ state: "valid", email: "manager.new@test.local", role: "MANAGER" });
 
     const userId = await acceptInvitation(token, "a-good-password-1", "9.9.9.1");
     const actor = await loadActor(userId);
-    expect(actor?.role).toBe("CLEANER");
-    expect(await authenticate("cleaner.new@test.local", "a-good-password-1", "9.9.9.1")).toBe(userId);
+    expect(actor?.role).toBe("MANAGER");
+    expect(await authenticate("manager.new@test.local", "a-good-password-1", "9.9.9.1")).toBe(userId);
     const invitation = await db.invitation.findUniqueOrThrow({ where: { userId } });
     expect(invitation.status).toBe("ACCEPTED");
     expect(await inspectInvitation(token)).toEqual({ state: "used" });
@@ -48,14 +48,17 @@ describe("invitations", () => {
   });
 
   it("lets only one of two simultaneous acceptances win", async () => {
-    await createStudent(w.staffA, { name: "Race", email: "race@test.local" });
+    await createUser(w.admin, { name: "Race", email: "race@test.local", role: "MANAGER" });
     const token = linkFor("race@test.local");
-    const results = await Promise.allSettled([acceptInvitation(token, "password-one-1", "9.9.9.2"), acceptInvitation(token, "password-two-2", "9.9.9.3")]);
+    const results = await Promise.allSettled([
+      acceptInvitation(token, "password-one-1", "9.9.9.2"),
+      acceptInvitation(token, "password-two-2", "9.9.9.3"),
+    ]);
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
   });
 
   it("refuses expired, revoked and resent-over links", async () => {
-    await createStudent(w.staffA, { name: "Expiring", email: "exp@test.local" });
+    await createUser(w.admin, { name: "Expiring", email: "exp@test.local", role: "MANAGER" });
     const first = linkFor("exp@test.local");
     const invitation = await db.invitation.findFirstOrThrow({ where: { email: "exp@test.local" } });
 
@@ -81,7 +84,7 @@ describe("invitations", () => {
   });
 
   it("refuses a link whose account changed email or was suspended", async () => {
-    await createStudent(w.staffA, { name: "Moved", email: "moved@test.local" });
+    await createUser(w.admin, { name: "Moved", email: "moved@test.local", role: "MANAGER" });
     const token = linkFor("moved@test.local");
     await db.user.updateMany({ where: { email: "moved@test.local" }, data: { email: "elsewhere@test.local" } });
     expect(await inspectInvitation(token)).toEqual({ state: "invalid" });
@@ -90,9 +93,8 @@ describe("invitations", () => {
   });
 
   it("prevents duplicate invitations for one address", async () => {
-    await createUser(w.admin, { name: "Dup", email: "dup@test.local", role: "STAFF" });
-    await expect(createUser(w.admin, { name: "Dup 2", email: "dup@test.local", role: "CLEANER" })).rejects.toBeInstanceOf(ConflictError);
-    await expect(createStudent(w.staffA, { name: "Dup 3", email: "dup@test.local" })).rejects.toBeInstanceOf(ConflictError);
+    await createUser(w.admin, { name: "Dup", email: "dup@test.local", role: "MANAGER" });
+    await expect(createUser(w.admin, { name: "Dup 2", email: "dup@test.local", role: "ADMIN" })).rejects.toBeInstanceOf(ConflictError);
     expect(await db.invitation.count({ where: { email: "dup@test.local" } })).toBe(1);
   });
 
@@ -100,7 +102,7 @@ describe("invitations", () => {
     const email = await import("@/lib/integrations/email");
     const send = vi.fn().mockRejectedValueOnce(new Error("Resend: request rejected with status 403"));
     vi.spyOn(email, "getEmailProvider").mockReturnValue({ key: "resend", send });
-    const { delivery } = await createUser(w.admin, { name: "Bounce", email: "bounce@test.local", role: "STAFF" });
+    const { delivery } = await createUser(w.admin, { name: "Bounce", email: "bounce@test.local", role: "MANAGER" });
     expect(delivery.delivered).toBe(false);
     const invitation = await db.invitation.findFirstOrThrow({ where: { email: "bounce@test.local" } });
     expect(invitation).toMatchObject({ status: "FAILED", sendCount: 1 });
@@ -110,39 +112,25 @@ describe("invitations", () => {
     expect(await db.invitation.findUniqueOrThrow({ where: { id: invitation.id } })).toMatchObject({ status: "PENDING", sendCount: 2, lastError: null });
   });
 
-  it("lets staff invite and resend only for students in their scope", async () => {
-    const student = await createStudent(w.staffA, { name: "Scoped", email: "scoped@test.local" });
-    const invitation = await db.invitation.findFirstOrThrow({ where: { email: "scoped@test.local" } });
-    expect(invitation.invitedById).toBe(w.staffA.userId);
-    await expect(resendInvitation(w.staffA, invitation.id)).resolves.toMatchObject({ delivered: true });
-    await expect(revokeInvitation(w.staffA, invitation.id)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(listInvitations(w.staffA, params())).rejects.toBeInstanceOf(ForbiddenError);
-
-    await db.studentApplication.create({ data: { studentId: student.id, propertyId: w.propertyA.id, status: "SUBMITTED" } });
-    await expect(getStudent(w.staffB, student.id)).rejects.toBeInstanceOf(NotFoundError);
-    await expect(resendInvitation(w.staffB, invitation.id)).rejects.toBeInstanceOf(NotFoundError);
-
-    const landlord = await createLandlord(w.admin, { contactName: "Lan Lord", email: "lan@test.local" });
-    const landlordInvite = await db.invitation.findUniqueOrThrow({ where: { userId: landlord.userId! } });
-    await expect(resendInvitation(w.staffA, landlordInvite.id)).rejects.toBeInstanceOf(NotFoundError);
-  });
-
-  it("never lets staff create staff, admin, landlord or cleaner accounts", async () => {
-    for (const role of ["ADMIN", "STAFF", "CLEANER", "STUDENT"] as const) {
-      await expect(createUser(w.staffA, { name: "x", email: `${role}@test.local`, role })).rejects.toBeInstanceOf(ForbiddenError);
-    }
-    await expect(createLandlord(w.staffA, { contactName: "x", email: "l@test.local" })).rejects.toBeInstanceOf(ForbiddenError);
+  it("creates students and landlords without password login accounts or invitations", async () => {
+    const student = await createStudent(w.managerA, { name: "No Login Student", email: "nologin.student@test.local" });
+    const landlord = await createLandlord(w.admin, { contactName: "Owner", email: "owner@test.local", companyName: "Owner GmbH" });
+    expect(student.email).toBe("nologin.student@test.local");
+    expect(landlord.email).toBe("owner@test.local");
+    expect(await db.user.count({ where: { email: { in: ["nologin.student@test.local", "owner@test.local"] } } })).toBe(0);
     expect(await db.invitation.count()).toBe(0);
   });
 
-  it("gives landlords their profile and students their record before they accept", async () => {
-    const landlord = await createLandlord(w.admin, { contactName: "Owner", email: "owner@test.local", companyName: "Owner GmbH" });
-    const userId = await acceptInvitation(linkFor("owner@test.local"), "a-good-password-1", "9.9.9.6");
-    expect((await loadActor(userId))?.landlordId).toBe(landlord.id);
+  it("never lets managers create user accounts or manage invitations", async () => {
+    for (const role of ["ADMIN", "MANAGER"] as const) {
+      await expect(createUser(w.managerA, { name: "x", email: `${role}@test.local`, role })).rejects.toBeInstanceOf(ForbiddenError);
+    }
+    await expect(listInvitations(w.managerA, params())).rejects.toBeInstanceOf(ForbiddenError);
+    expect(await db.invitation.count()).toBe(0);
   });
 
   it("lists invitations with their effective status for admins", async () => {
-    await createStudent(w.staffA, { name: "Listed", email: "listed@test.local" });
+    await createUser(w.admin, { name: "Listed", email: "listed@test.local", role: "MANAGER" });
     const invitation = await db.invitation.findFirstOrThrow({ where: { email: "listed@test.local" } });
     await db.invitation.update({ where: { id: invitation.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
     const expired = await listInvitations(w.admin, params({ status: "EXPIRED" }));
@@ -152,7 +140,7 @@ describe("invitations", () => {
   });
 
   it("stores only token hashes", async () => {
-    await createStudent(w.staffA, { name: "Hash", email: "hash@test.local" });
+    await createUser(w.admin, { name: "Hash", email: "hash@test.local", role: "MANAGER" });
     const token = linkFor("hash@test.local");
     const invitation = await db.invitation.findFirstOrThrow({ where: { email: "hash@test.local" } });
     expect(invitation.tokenHash).toBe(sha256(token));
@@ -160,11 +148,11 @@ describe("invitations", () => {
   });
 
   it("revokes all of a user's sessions on request, but not the admin's own", async () => {
-    const target = await makeActor("STAFF");
+    const target = await makeActor("MANAGER");
     await db.session.createMany({ data: [1, 2].map((i) => ({ userId: target.userId, tokenHash: sha256(`t${i}`), expiresAt: new Date(Date.now() + 86400000) })) });
     expect(await revokeSessions(w.admin, target.userId)).toBe(2);
     expect(await db.session.count({ where: { userId: target.userId } })).toBe(0);
     await expect(revokeSessions(w.admin, w.admin.userId)).rejects.toThrow(/change your password/);
-    await expect(revokeSessions(w.staffA, target.userId)).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(revokeSessions(w.managerA, target.userId)).rejects.toBeInstanceOf(ForbiddenError);
   });
 });

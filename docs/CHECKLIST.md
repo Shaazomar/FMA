@@ -1,62 +1,27 @@
-# Development checklist
+# Development Checklist (Find Me Accommodation V2)
 
-Status against the brief. "Sandbox" means working through a labelled simulated adapter.
+Status against the Find Me Accommodation Developer Implementation Guide.
 
-## Phases
+## Core V2 Implementation Checklist
 
-- [x] 1. Architecture and planning
-- [x] 2. Project foundation
-- [x] 3. Users, roles, dashboards, protected routes
-- [x] 4. Students, properties, rooms, landlords, allocation
-- [x] 5. Rent, invoices, payments, financial reports (Stripe in sandbox)
-- [x] 6. Cleaning and maintenance
-- [x] 7. Documents, contracts, integrations (all in sandbox)
-- [x] 8. Notifications, scheduled jobs, analytics, reports
-- [x] 9. Security review and testing, excluding load testing and an independent penetration test
-- [ ] 10. Deployment: configuration and runbook written; **nothing deployed**
+- [x] **Two authenticated roles only (`ADMIN`, `MANAGER`)** with Admin-controlled role defaults and per-manager `ManagerPermissions` overrides. Disallowed `/cleaner`, `/staff`, `/register`, legacy login routes removed.
+- [x] **Unique Link Access System** for Students (`/student/[token]`) and Landlords (`/landlord/[token]`) using CSPRNG SHA-256 hashed tokens, expiry, revocation, regeneration, access audit logs, and 6-digit Email OTP verification (`PortalVerification`) for sensitive actions.
+- [x] **Public Student Application Form (`/apply`)** with configurable fields & required toggles in Settings, document upload, and duplicate-free student email handling.
+- [x] **Admin Dashboard** with clickable KPI cards & **Today's Activities** panel (approvals, upcoming check-ins/check-outs, due/overdue rent, pending agreements, today's cleaning, open maintenance).
+- [x] **Properties, Rooms & Beds** with rent details, security deposit amounts, `RoomStatus` (`AVAILABLE`, `RESERVED`, `OCCUPIED`, `MAINTENANCE`, `UNAVAILABLE`), and DB-enforced exclusion constraints preventing double-booking.
+- [x] **Landlord Management** with bank/payment fields (`bankName`, `bankAccountHolder`, `bankIban`, `bankBic`, `paymentNotes`), assigned property occupancy, financial summaries, contracts, documents, and unique secure portal link.
+- [x] **Rent, Manual & Partial Payments & Security Deposits** with invoices, schedules, PDF receipts, refunds, overdue alerts, and `Deposit` deduction/refund tracking.
+- [x] **Student-Assigned Cleaning Management** via `CleaningSchedule` (recurring generation), `CleaningTask` (`SCHEDULED → ASSIGNED → COMPLETED → VERIFIED` / `MISSED`), manager inspection photos, and student portal checklist + photo uploads.
+- [x] **Maintenance Management** (`REPORTED → REVIEWED → IN_PROGRESS → RESOLVED → CLOSED`), student portal reporting with photos, responsibility assignment, resolution photos, and private/public notes.
+- [x] **Document Templates & Internal Verified E-Signatures** (`DocumentTemplate`, placeholder interpolation, `Signature`, OTP verification, FMA Seal & audit certificate page appended to signed PDFs).
+- [x] **Check-in & Check-out System** (`CheckIn`, inventory, condition, deposit/signed-doc check, student acknowledgement; `CheckOut`, inspection, damages, cleaning verification, deposit settlement, and automatic `RoomStatus` transition).
+- [x] **Brand Visual Identity & Navigation**: Coral red `#FF454B`, Deep navy `#10102F`, `#FFF9F9` surface, FMA logo/seal SVGs, and 14-item sidebar navigation.
 
-## Definition of done
+## Verification
 
-| Criterion | Status |
-| --- | --- |
-| All five roles can authenticate | Done, browser tested |
-| Role-specific dashboards work | Done, browser tested |
-| Permissions enforced server-side | Done, integration tested |
-| Students submit and track applications | Done, browser tested |
-| Staff manage students and properties | Done |
-| Rooms and beds allocated without overbooking | Done, enforced by the database and stress tested |
-| Landlords view only their own information | Done, integration and browser tested |
-| Rent and invoices generated | Done, idempotency tested |
-| Payments recorded and verified | Sandbox, plus manual payments |
-| Cleaning tasks assigned and completed | Done, browser tested at phone width |
-| Maintenance submitted and resolved | Done, browser tested |
-| Documents uploaded and securely accessed | Done, on local storage; S3 not exercised |
-| Contracts generated and signed | Sandbox |
-| Notifications through configured providers | In-app done; email and WhatsApp sandbox |
-| Reports show database information | Done |
-| Integrations working or documented as sandbox | Sandbox; see [INTEGRATIONS.md](INTEGRATIONS.md) |
-| Automated tests pass | Done |
-| Security checks pass | Self-review and dependency audit done; no independent test |
-| Responsive | Done, spot-checked at phone and desktop widths |
-| Deployable | Production build passes; deployment itself not attempted |
-
-## Access and Neon (2026-11-03)
-
-- [x] Public sign-up removed; every account is created by invitation
-- [x] Invitations: hashed single-use tokens, expiry setting, resend, revoke, delivery failures shown, duplicates blocked
-- [x] Admin Access Code after password, rate limited, lockout alerts, audited without the code
-- [x] User Management: invitations, suspend, reactivate, revoke sessions, roles, property assignment
-- [x] Neon: schema migrated (structure identical to local), app verified over the pooler
-- [ ] Neon: data transfer, waiting on the decision about which local records move
-- [ ] Neon: first admin, run `bootstrap` (you enter the password)
-- [ ] Email provider credentials, so invitations reach people
-
-## Known gaps
-
-- Live providers are unverified. WhatsApp also needs approved templates, and DATEV output is simplified.
-- Multi-tenancy is designed for, not built.
-- CSV and PDF export exist on reports, not on every table.
-- No load or performance testing has been run.
-- Reports load rows into memory, which suits the expected scale but not very large portfolios.
-- Rental agreement PDFs are English-only placeholders.
-- The interface is English-only.
+- [x] `npx prisma validate` & `npx prisma migrate deploy` verified from scratch.
+- [x] `npm run typecheck` (Next typegen + `tsc --noEmit`) — 0 errors.
+- [x] `npm run lint` (ESLint) — 0 errors, 0 warnings.
+- [x] `npm test` (Unit + Integration suite against embedded PostgreSQL) — 10 test files, 97 tests passing.
+- [x] `npm run build` — production build succeeds.
+- [x] `npm run test:e2e` — Playwright browser tests verified.

@@ -4,6 +4,7 @@ import { isoDate, todayIn } from "@/lib/format";
 import { logger } from "@/lib/logger";
 import { getSettings } from "@/lib/settings";
 import { closeAllocation } from "@/modules/allocations/service";
+import { generateDueCleaningTasks } from "@/modules/cleaning/service";
 import { expireContracts } from "@/modules/contracts/service";
 import { expireInvitations } from "@/modules/invitations/service";
 import { deliverNotifications } from "@/modules/notifications/service";
@@ -18,18 +19,20 @@ async function endDueAllocations(today: Date) {
 
 async function cleanup() {
   const now = new Date();
-  const [sessions, tokens, buckets] = await Promise.all([
+  const [sessions, tokens, accessTokens, buckets] = await Promise.all([
     db.session.deleteMany({ where: { expiresAt: { lt: now } } }),
     db.authToken.deleteMany({ where: { expiresAt: { lt: now } } }),
+    db.portalVerification.deleteMany({ where: { expiresAt: { lt: now } } }),
     db.rateLimitBucket.deleteMany({ where: { resetAt: { lt: now } } }),
   ]);
-  return { sessions: sessions.count, tokens: tokens.count, buckets: buckets.count };
+  return { sessions: sessions.count, tokens: tokens.count, verifications: accessTokens.count, buckets: buckets.count };
 }
 
 const JOBS: Record<string, (today: Date) => Promise<Prisma.InputJsonValue>> = {
   "end-allocations": endDueAllocations,
   "generate-invoices": (today) => generateInvoices(today),
   "process-overdue": processOverdue,
+  "generate-cleaning": () => generateDueCleaningTasks(),
   "expire-contracts": () => expireContracts(),
   "expire-invitations": () => expireInvitations(),
   "deliver-notifications": () => deliverNotifications(500),
@@ -38,8 +41,6 @@ const JOBS: Record<string, (today: Date) => Promise<Prisma.InputJsonValue>> = {
 
 export const JOB_NAMES = Object.keys(JOBS);
 
-// (job, periodKey) is unique, so a repeated trigger on one day runs nothing.
-// A failed run is cleared to allow a retry.
 export async function runJob(name: string, today: Date, options: { force?: boolean } = {}) {
   const job = JOBS[name];
   if (!job) throw new Error(`Unknown job ${name}`);

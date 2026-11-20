@@ -1,7 +1,7 @@
 import "server-only";
 import { audit } from "@/lib/audit";
 import { db } from "@/lib/database/client";
-import { DomainError, ForbiddenError, NotFoundError } from "@/lib/errors";
+import { DomainError, NotFoundError } from "@/lib/errors";
 import { getStorage } from "@/lib/integrations/storage";
 import { contains, enumFilter, type ListParams } from "@/lib/list";
 import { assertCan, type Actor } from "@/lib/permissions/actor";
@@ -11,30 +11,13 @@ import type { Prisma } from "@/generated/prisma/client";
 
 const LANDLORD_VISIBLE: DocumentCategory[] = ["PROPERTY", "LANDLORD_AGREEMENT"];
 
-// Access is decided by what a document is about and by its category. Landlords
-// never reach student identity or application files, even on their own
-// property, because those documents link to the property too.
 export function documentScope(actor: Actor): Prisma.DocumentWhereInput {
   const live = { deletedAt: null };
-  switch (actor.role) {
-    case RoleName.ADMIN:
-      return live;
-    case RoleName.STAFF:
-      return {
-        ...live,
-        OR: [{ property: propertyScope(actor) }, { student: studentScope(actor) }, { landlord: landlordScope(actor) }],
-      };
-    case RoleName.LANDLORD:
-      return {
-        ...live,
-        category: { in: LANDLORD_VISIBLE },
-        OR: [{ landlordId: actor.landlordId ?? "__none__" }, { property: propertyScope(actor) }],
-      };
-    case RoleName.STUDENT:
-      return { ...live, studentId: actor.studentId ?? "__none__" };
-    default:
-      return { id: "__none__" };
-  }
+  if (actor.role === RoleName.ADMIN) return live;
+  return {
+    ...live,
+    OR: [{ property: propertyScope(actor) }, { student: studentScope(actor) }, { landlord: landlordScope(actor) }],
+  };
 }
 
 export async function listDocuments(actor: Actor, params: ListParams) {
@@ -47,7 +30,7 @@ export async function listDocuments(actor: Actor, params: ListParams) {
     db.document.findMany({
       where,
       include: {
-        student: { select: { id: true, user: { select: { name: true } } } },
+        student: { select: { id: true, name: true } },
         property: { select: { id: true, name: true } },
         landlord: { select: { id: true, contactName: true } },
         versions: { orderBy: { version: "desc" }, take: 1 },
@@ -62,30 +45,21 @@ export async function listDocuments(actor: Actor, params: ListParams) {
   return { rows, total };
 }
 
-// Students can see their contracts and receipts but may only change files they
-// supplied themselves.
-function assertStudentMayChange(actor: Actor, category: DocumentCategory) {
-  if (actor.role === RoleName.STUDENT && category !== "STUDENT_ID" && category !== "STUDENT_APPLICATION") throw new ForbiddenError();
-}
-
 type Upload = { storageKey: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string };
-
 export type DocumentInput = { title: string; category: DocumentCategory; studentId?: string; landlordId?: string; propertyId?: string };
 
 export async function createDocument(actor: Actor, input: DocumentInput, upload: Upload) {
   assertCan(actor, "documents.write");
-  // Links are validated against the caller's scope, so nobody can attach a file
-  // to a record they cannot see.
-  if (actor.role === RoleName.STUDENT) {
-    if (input.category !== "STUDENT_ID" && input.category !== "STUDENT_APPLICATION") throw new ForbiddenError();
-    input = { title: input.title, category: input.category, studentId: actor.studentId ?? undefined };
-  } else {
-    if (!input.studentId && !input.landlordId && !input.propertyId) throw new DomainError("Link this document to a student, landlord or property.");
-    if (input.studentId && !(await db.student.findFirst({ where: { AND: [{ id: input.studentId }, studentScope(actor)] } }))) throw new NotFoundError();
-    if (input.propertyId && !(await db.property.findFirst({ where: { id: input.propertyId, ...propertyScope(actor) } }))) throw new NotFoundError();
-    if (input.landlordId && !(await db.landlord.findFirst({ where: { id: input.landlordId, ...landlordScope(actor) } }))) throw new NotFoundError();
+  if (!input.studentId && !input.landlordId && !input.propertyId) {
+    throw new DomainError("Link this document to a student, landlord or property.");
   }
-  const document = await db.document.create({ data: { ...input, versions: { create: { ...upload, version: 1, uploadedById: actor.userId } } } });
+  if (input.studentId && !(await db.student.findFirst({ where: { AND: [{ id: input.studentId }, studentScope(actor)] } }))) throw new NotFoundError();
+  if (input.propertyId && !(await db.property.findFirst({ where: { id: input.propertyId, ...propertyScope(actor) } }))) throw new NotFoundError();
+  if (input.landlordId && !(await db.landlord.findFirst({ where: { id: input.landlordId, ...landlordScope(actor) } }))) throw new NotFoundError();
+
+  const document = await db.document.create({
+    data: { ...input, versions: { create: { ...upload, version: 1, uploadedById: actor.userId } } },
+  });
   await audit(actor, { action: "document.uploaded", entityType: "Document", entityId: document.id, metadata: { category: input.category } });
   return document;
 }
@@ -98,8 +72,7 @@ async function accessible(actor: Actor, id: string) {
 
 export async function addDocumentVersion(actor: Actor, id: string, upload: Upload) {
   assertCan(actor, "documents.write");
-  const document = await accessible(actor, id);
-  assertStudentMayChange(actor, document.category);
+  await accessible(actor, id);
   await db.$transaction(async (tx) => {
     const document = await tx.document.update({ where: { id }, data: { currentVersion: { increment: 1 } } });
     await tx.documentVersion.create({ data: { ...upload, documentId: id, version: document.currentVersion, uploadedById: actor.userId } });
@@ -109,18 +82,11 @@ export async function addDocumentVersion(actor: Actor, id: string, upload: Uploa
 
 export async function deleteDocument(actor: Actor, id: string) {
   assertCan(actor, "documents.write");
-  const document = await accessible(actor, id);
-  assertStudentMayChange(actor, document.category);
+  await accessible(actor, id);
   await db.document.update({ where: { id }, data: { deletedAt: new Date() } });
   await audit(actor, { action: "document.deleted", entityType: "Document", entityId: id });
 }
 
-export async function documentVersions(actor: Actor, id: string) {
-  assertCan(actor, "documents.read");
-  return accessible(actor, id);
-}
-
-// Authorization happens here, before any URL exists. The URL expires in minutes.
 export async function documentDownloadUrl(actor: Actor, id: string, options: { version?: number; inline?: boolean } = {}) {
   assertCan(actor, "documents.read");
   const document = await accessible(actor, id);
@@ -130,14 +96,38 @@ export async function documentDownloadUrl(actor: Actor, id: string, options: { v
   return getStorage().signedUrl(version.storageKey, { fileName: version.fileName, contentType: version.mimeType, inline: options.inline });
 }
 
-// Photos have no Document row, so each kind is checked against its parent record.
+// ------------------------------------------------------------------ Document Templates
+
+export async function listTemplates(actor: Actor) {
+  assertCan(actor, "documents.read");
+  return db.documentTemplate.findMany({ orderBy: { createdAt: "desc" } });
+}
+
+export async function createDocumentTemplate(
+  actor: Actor,
+  input: { name: string; category: DocumentCategory; description?: string; bodyText?: string; storageKey?: string; fileName?: string },
+) {
+  assertCan(actor, "documents.write");
+  const template = await db.documentTemplate.create({
+    data: { ...input, createdById: actor.userId },
+  });
+  await audit(actor, { action: "template.created", entityType: "DocumentTemplate", entityId: template.id });
+  return template;
+}
+
+export async function toggleTemplateActive(actor: Actor, id: string, isActive: boolean) {
+  assertCan(actor, "documents.write");
+  await db.documentTemplate.update({ where: { id }, data: { isActive } });
+  await audit(actor, { action: "template.toggled", entityType: "DocumentTemplate", entityId: id, metadata: { isActive } });
+}
+
+// ------------------------------------------------------------------ Photos (backoffice + portal)
+
 export async function photoUrl(actor: Actor, kind: string, id: string) {
   const { cleaningScope, maintenanceScope } = await import("@/lib/permissions/scope");
   let key: string | undefined;
   if (kind === "property") {
-    const image = await db.propertyImage.findFirst({
-      where: { id, property: actor.role === RoleName.STUDENT ? { isListed: true, archivedAt: null } : propertyScope(actor) },
-    });
+    const image = await db.propertyImage.findFirst({ where: { id, property: propertyScope(actor) } });
     key = image?.storageKey;
   } else if (kind === "cleaning") {
     const photo = await db.cleaningPhoto.findFirst({ where: { id, task: cleaningScope(actor) } });
@@ -145,7 +135,87 @@ export async function photoUrl(actor: Actor, kind: string, id: string) {
   } else if (kind === "maintenance") {
     const photo = await db.maintenancePhoto.findFirst({ where: { id, request: maintenanceScope(actor) } });
     key = photo?.storageKey;
+  } else if (kind === "inspection") {
+    const photo = await db.inspectionPhoto.findFirst({
+      where: {
+        id,
+        OR: [{ checkIn: { property: propertyScope(actor) } }, { checkOut: { property: propertyScope(actor) } }],
+      },
+    });
+    key = photo?.storageKey;
   }
   if (!key) throw new NotFoundError();
-  return getStorage().signedUrl(key, { fileName: key.split("/").pop()!, contentType: key.endsWith("png") ? "image/png" : key.endsWith("webp") ? "image/webp" : "image/jpeg", inline: true });
+  return signedPhotoUrl(key);
+}
+
+export async function portalDocumentDownloadUrl(
+  scope: { studentId: string } | { landlordId: string },
+  documentId: string,
+  options: { inline?: boolean } = {},
+) {
+  const where: Prisma.DocumentWhereInput =
+    "studentId" in scope
+      ? { id: documentId, deletedAt: null, studentId: scope.studentId }
+      : {
+          id: documentId,
+          deletedAt: null,
+          category: { in: LANDLORD_VISIBLE },
+          OR: [{ landlordId: scope.landlordId }, { property: { landlordId: scope.landlordId } }],
+        };
+  const doc = await db.document.findFirst({ where, include: { versions: { orderBy: { version: "desc" }, take: 1 } } });
+  const version = doc?.versions[0];
+  if (!version) throw new NotFoundError();
+  return getStorage().signedUrl(version.storageKey, { fileName: version.fileName, contentType: version.mimeType, inline: options.inline });
+}
+
+export async function portalPhotoUrl(
+  scope: { studentId: string } | { landlordId: string },
+  kind: string,
+  id: string,
+) {
+  let key: string | undefined;
+  if ("studentId" in scope) {
+    if (kind === "cleaning") {
+      key = (await db.cleaningPhoto.findFirst({ where: { id, task: { studentId: scope.studentId } } }))?.storageKey;
+    } else if (kind === "maintenance") {
+      key = (await db.maintenancePhoto.findFirst({ where: { id, request: { studentId: scope.studentId } } }))?.storageKey;
+    } else if (kind === "inspection") {
+      key = (await db.inspectionPhoto.findFirst({
+        where: { id, OR: [{ checkIn: { studentId: scope.studentId } }, { checkOut: { studentId: scope.studentId } }] },
+      }))?.storageKey;
+    } else if (kind === "property") {
+      key = (await db.propertyImage.findFirst({
+        where: {
+          id,
+          property: {
+            rooms: {
+              some: {
+                beds: {
+                  some: {
+                    allocations: { some: { studentId: scope.studentId, status: { in: ["RESERVED", "ACTIVE"] } } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }))?.storageKey;
+    }
+  } else {
+    if (kind === "property") {
+      key = (await db.propertyImage.findFirst({ where: { id, property: { landlordId: scope.landlordId } } }))?.storageKey;
+    } else if (kind === "maintenance") {
+      key = (await db.maintenancePhoto.findFirst({ where: { id, request: { property: { landlordId: scope.landlordId } } } }))?.storageKey;
+    }
+  }
+  if (!key) throw new NotFoundError();
+  return signedPhotoUrl(key);
+}
+
+function signedPhotoUrl(key: string) {
+  return getStorage().signedUrl(key, {
+    fileName: key.split("/").pop()!,
+    contentType: key.endsWith("png") ? "image/png" : key.endsWith("webp") ? "image/webp" : "image/jpeg",
+    inline: true,
+  });
 }

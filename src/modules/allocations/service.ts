@@ -7,6 +7,7 @@ import { assertCan, type Actor } from "@/lib/permissions/actor";
 import { allocationScope, propertyScope } from "@/lib/permissions/scope";
 import { getSettings } from "@/lib/settings";
 import { generateContractDocument } from "@/modules/contracts/service";
+import { syncRoomStatusFromAllocations } from "@/modules/properties/service";
 import { nextNumber } from "@/modules/rent/numbering";
 import { notify } from "@/modules/notifications/service";
 import { AllocationStatus, BedStatus, RoleName } from "@/generated/prisma/enums";
@@ -15,9 +16,11 @@ import type { Prisma } from "@/generated/prisma/client";
 export type AllocateInput = { applicationId: string; bedId: string; startDate: Date; endDate: Date; depositAmount: number };
 
 const allocationInclude = {
-  student: { include: { user: { select: { name: true, email: true } } } },
+  student: { select: { id: true, name: true, email: true } },
   bed: { include: { room: { include: { property: { select: { id: true, name: true } } } } } },
-  agreement: { include: { contracts: { orderBy: { createdAt: "desc" as const }, take: 1 } } },
+  agreement: { include: { contracts: { orderBy: { createdAt: "desc" as const }, take: 1 }, deposit: true } },
+  checkIn: true,
+  checkOut: true,
 } satisfies Prisma.RoomAllocationInclude;
 
 export async function listAllocations(actor: Actor, params: ListParams) {
@@ -29,7 +32,7 @@ export async function listAllocations(actor: Actor, params: ListParams) {
       allocationScope(actor),
       status ? { status } : {},
       propertyId ? { bed: { room: { propertyId } } } : {},
-      params.q ? { OR: [{ student: { user: { name: contains(params.q) } } }, { bed: { room: { roomNumber: contains(params.q) } } }] } : {},
+      params.q ? { OR: [{ student: { name: contains(params.q) } }, { bed: { room: { roomNumber: contains(params.q) } } }] } : {},
     ],
   };
   const [rows, total] = await Promise.all([
@@ -52,28 +55,29 @@ export async function getAllocation(actor: Actor, id: string) {
   return allocation;
 }
 
-// The exclusion constraints in the migration are the guarantee against double
-// booking. Everything before the insert only produces friendlier errors.
 export async function allocateRoom(actor: Actor, input: AllocateInput) {
   assertCan(actor, "allocations.write");
   if (input.endDate <= input.startDate) throw new DomainError("End date must be after the start date.", { endDate: "Must be after the start date." });
-  const application = await db.studentApplication.findFirst({ where: { id: input.applicationId, status: "APPROVED", property: propertyScope(actor) } });
+  const application = await db.studentApplication.findFirst({
+    where: {
+      id: input.applicationId,
+      status: "APPROVED",
+      OR: [{ property: propertyScope(actor) }, { propertyId: null }],
+    },
+  });
   if (!application) throw new DomainError("Only approved applications can be allocated.", { applicationId: "Choose an approved application." });
   const bed = await db.bed.findFirst({
     where: { id: input.bedId, room: { archivedAt: null, property: { ...propertyScope(actor), archivedAt: null } } },
-    include: { room: true },
+    include: { room: { include: { property: true } } },
   });
   if (!bed) throw new DomainError("Choose an available bed.", { bedId: "Choose an available bed." });
   if (bed.status !== BedStatus.IN_SERVICE) throw new ConflictError("That bed is out of service.");
 
   const settings = await getSettings();
   const reference = await nextNumber("agreement");
+  const contractRef = await nextNumber("contract");
   try {
     const { allocation, contract } = await db.$transaction(async (tx) => {
-      // Racing exclusion checks deadlock each other, and repeated deadlock rounds
-      // can abort every request, including the one that should win. Queuing on
-      // these locks, always in sorted order, lets the first through and gives the
-      // rest an immediate constraint error.
       for (const key of [`bed:${bed.id}`, `student:${application.studentId}`].sort()) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
       }
@@ -101,19 +105,42 @@ export async function allocateRoom(actor: Actor, input: AllocateInput) {
           terms: settings.agreementTerms,
         },
       });
-      const contract = await tx.contract.create({ data: { rentalAgreementId: agreement.id, studentId: application.studentId } });
+      if (input.depositAmount > 0) {
+        await tx.deposit.create({
+          data: {
+            rentalAgreementId: agreement.id,
+            studentId: application.studentId,
+            propertyId: bed.room.propertyId,
+            amount: input.depositAmount,
+            currency: settings.currency,
+            status: "PENDING",
+          },
+        });
+      }
+      const contract = await tx.contract.create({
+        data: {
+          reference: contractRef,
+          type: "STUDENT_ACCOMMODATION",
+          title: `Student Accommodation Agreement ${reference}`,
+          rentalAgreementId: agreement.id,
+          studentId: application.studentId,
+          propertyId: bed.room.propertyId,
+          terms: settings.agreementTerms,
+        },
+      });
       await tx.student.update({ where: { id: application.studentId }, data: { status: "ALLOCATED" } });
+      await tx.studentApplication.update({ where: { id: application.id }, data: { status: "ROOM_ALLOCATED", propertyId: bed.room.propertyId } });
+      await syncRoomStatusFromAllocations(bed.roomId, tx);
       await audit(actor, { action: "allocation.created", entityType: "RoomAllocation", entityId: allocation.id, metadata: { bedId: bed.id } }, tx);
       return { allocation, contract };
     }, { maxWait: 5_000, timeout: 15_000 });
+
     await generateContractDocument(contract.id);
-    const student = await db.student.findUniqueOrThrow({ where: { id: application.studentId } });
     await notify({
-      userId: student.userId,
+      studentId: application.studentId,
       type: "allocation.created",
       title: "Room allocated",
-      body: `You have been allocated room ${bed.room.roomNumber}. Your rental agreement will follow.`,
-      link: "/student/agreement",
+      body: `You have been allocated room ${bed.room.roomNumber} at ${bed.room.property.name}. Please review and sign your accommodation agreement using your personal student link.`,
       dedupeKey: `allocation:${allocation.id}`,
     });
     return allocation;
@@ -139,13 +166,17 @@ export async function cancelAllocation(actor: Actor, id: string) {
       await tx.rentalAgreement.update({ where: { id: allocation.agreement.id }, data: { status: "TERMINATED" } });
       await tx.contract.updateMany({ where: { rentalAgreementId: allocation.agreement.id, status: { notIn: ["SIGNED", "CANCELLED"] } }, data: { status: "CANCELLED" } });
     }
+    if (allocation.applicationId) {
+      await tx.studentApplication.update({ where: { id: allocation.applicationId }, data: { status: "APPROVED" } });
+    }
     await tx.student.update({ where: { id: allocation.studentId }, data: { status: "APPROVED" } });
+    await syncRoomStatusFromAllocations(allocation.bed.roomId, tx);
     await audit(actor, { action: "allocation.cancelled", entityType: "RoomAllocation", entityId: id }, tx);
   });
 }
 
 export async function closeAllocation(id: string, endDate: Date | null) {
-  const allocation = await db.roomAllocation.findUniqueOrThrow({ where: { id }, include: { agreement: true } });
+  const allocation = await db.roomAllocation.findUniqueOrThrow({ where: { id }, include: { agreement: true, bed: true } });
   const remains = await liveAllocationsRemain(allocation.studentId, id);
   await db.$transaction(async (tx) => {
     await tx.roomAllocation.update({ where: { id }, data: { status: "ENDED", ...(endDate ? { endDate } : {}) } });
@@ -154,6 +185,7 @@ export async function closeAllocation(id: string, endDate: Date | null) {
       await tx.rentSchedule.updateMany({ where: { rentalAgreementId: allocation.agreement.id }, data: { isActive: false, ...(endDate ? { endDate } : {}) } });
     }
     if (!remains) await tx.student.update({ where: { id: allocation.studentId }, data: { status: "FORMER" } });
+    await syncRoomStatusFromAllocations(allocation.bed.roomId, tx);
   });
 }
 
@@ -169,9 +201,14 @@ export async function endAllocation(actor: Actor, id: string, endDate: Date) {
 export async function currentAllocation(studentId: string) {
   return db.roomAllocation.findFirst({
     where: { studentId, status: { in: ["RESERVED", "ACTIVE"] } },
-    include: { bed: { include: { room: { include: { property: true } } } }, agreement: true },
+    include: {
+      bed: { include: { room: { include: { property: true } } } },
+      agreement: { include: { deposit: true } },
+      checkIn: { include: { photos: true } },
+      checkOut: { include: { photos: true } },
+    },
     orderBy: { startDate: "desc" },
   });
 }
 
-export const isAllocationManager = (actor: Actor) => actor.role === RoleName.ADMIN || actor.role === RoleName.STAFF;
+export const isAllocationManager = (actor: Actor) => actor.role === RoleName.ADMIN || actor.role === RoleName.MANAGER;

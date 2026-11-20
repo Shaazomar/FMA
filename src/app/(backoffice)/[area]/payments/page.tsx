@@ -20,7 +20,7 @@ export default async function PaymentsPage({ params, searchParams }: AreaProps) 
   const canRefund = can(actor, "payments.refund");
   return (
     <>
-      <PageHeader title="Payments" crumbs={[{ label: "Rent", href: `${base}/rent` }, { label: "Payments" }]} />
+      <PageHeader title="Payments" crumbs={[{ label: "Rent & Payments", href: `${base}/rent` }, { label: "Payments" }]} />
       <Panel flush>
         <DataTable
           basePath={`${base}/payments`}
@@ -32,8 +32,8 @@ export default async function PaymentsPage({ params, searchParams }: AreaProps) 
           filters={[{ name: "property", label: "Property", options: properties.map((p) => ({ value: p.id, label: p.name })) }]}
           emptyTitle="No payments yet"
           columns={[
-            { key: "receipt", label: "Receipt", render: (p) => <a href={`/api/payments/${p.id}/receipt`} className="font-medium text-primary hover:underline">{p.receiptNumber}</a> },
-            { key: "student", label: "Student", render: (p) => p.student.user.name },
+            { key: "receipt", label: "Receipt", render: (p) => <a href={`/api/payments/${p.id}/receipt`} className="font-medium text-[#10102F] hover:text-brand hover:underline">{p.receiptNumber}</a> },
+            { key: "student", label: "Student", render: (p) => p.student.name },
             { key: "invoice", label: "Invoice", hideOnMobile: true, render: (p) => p.invoice.number },
             { key: "method", label: "Method", hideOnMobile: true, render: (p) => titleCase(p.method) },
             { key: "date", label: "Date", sortKey: "paidAt", hideOnMobile: true, render: (p) => formatDate(p.paidAt) },

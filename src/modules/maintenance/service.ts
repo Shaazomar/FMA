@@ -10,15 +10,22 @@ import { maintenanceScope } from "@/lib/permissions/scope";
 import { currentAllocation } from "@/modules/allocations/service";
 import { notify, notifyManagers } from "@/modules/notifications/service";
 import { assertPropertyAccess } from "@/modules/properties/service";
-import { MaintenanceCategory, MaintenancePhotoStage, MaintenancePriority, MaintenanceStatus, RoleName } from "@/generated/prisma/enums";
+import { MaintenanceCategory, MaintenancePhotoStage, MaintenancePriority, MaintenanceStatus } from "@/generated/prisma/enums";
 import type { Prisma } from "@/generated/prisma/client";
 
-export type MaintenanceInput = { category: MaintenanceCategory; title: string; description: string; propertyId?: string; roomId?: string };
+export type MaintenanceInput = {
+  category: MaintenanceCategory;
+  title: string;
+  description: string;
+  priority?: MaintenancePriority;
+  propertyId?: string;
+  roomId?: string;
+};
 
 const include = {
   property: { select: { id: true, name: true, landlordId: true } },
   room: { select: { id: true, roomNumber: true } },
-  student: { select: { id: true, userId: true, user: { select: { name: true } } } },
+  student: { select: { id: true, name: true, email: true } },
   assignments: { orderBy: { assignedAt: "desc" as const } },
   photos: { orderBy: { createdAt: "asc" as const } },
   events: { orderBy: { createdAt: "asc" as const }, include: { actor: { select: { name: true } } } },
@@ -57,52 +64,31 @@ export async function getMaintenance(actor: Actor, id: string) {
   assertCan(actor, "maintenance.read");
   const request = await db.maintenanceRequest.findFirst({ where: { AND: [{ id }, maintenanceScope(actor)] }, include });
   if (!request) throw new NotFoundError();
-  const staffView = actor.role === RoleName.ADMIN || actor.role === RoleName.STAFF;
-  const events = staffView ? request.events : request.events.filter((e) => !e.isInternal);
-  if (actor.role !== RoleName.LANDLORD) return { ...request, events };
-  // Landlords follow progress without learning who reported or acted.
-  return {
-    ...request,
-    student: null,
-    studentId: null,
-    reportedById: null,
-    events: events.map((e) => ({ ...e, actorId: null, actor: { name: "Property team" } })),
-  };
+  return request;
 }
 
 export async function createMaintenance(actor: Actor, input: MaintenanceInput) {
   assertCan(actor, "maintenance.create");
-  let propertyId: string;
-  let roomId: string | null;
-  let studentId: string | null = null;
-  if (actor.role === RoleName.STUDENT) {
-    // Location comes from the student's own allocation, never from the form.
-    const allocation = actor.studentId ? await currentAllocation(actor.studentId) : null;
-    if (!allocation) throw new DomainError("You need a room allocation to submit a maintenance request.");
-    propertyId = allocation.bed.room.propertyId;
-    roomId = allocation.bed.roomId;
-    studentId = actor.studentId;
-  } else {
-    if (!input.propertyId) throw new DomainError("Choose a property.", { propertyId: "Choose a property." });
-    await assertPropertyAccess(actor, input.propertyId);
-    propertyId = input.propertyId;
-    roomId = input.roomId ?? null;
-    if (roomId && !(await db.room.findFirst({ where: { id: roomId, propertyId } }))) throw new DomainError("That room is not in this property.", { roomId: "Choose a room in this property." });
+  if (!input.propertyId) throw new DomainError("Choose a property.", { propertyId: "Choose a property." });
+  await assertPropertyAccess(actor, input.propertyId);
+  const roomId = input.roomId || null;
+  if (roomId && !(await db.room.findFirst({ where: { id: roomId, propertyId: input.propertyId } }))) {
+    throw new DomainError("That room is not in this property.", { roomId: "Choose a room in this property." });
   }
   const request = await db.maintenanceRequest.create({
     data: {
-      propertyId,
+      propertyId: input.propertyId,
       roomId,
-      studentId,
       reportedById: actor.userId,
       category: input.category,
+      priority: input.priority ?? MaintenancePriority.MEDIUM,
       title: input.title,
       description: input.description,
-      events: { create: { actorId: actor.userId, type: "STATUS_CHANGE", message: "Request submitted" } },
+      events: { create: { actorId: actor.userId, type: "STATUS_CHANGE", message: "Request reported" } },
     },
   });
   await audit(actor, { action: "maintenance.created", entityType: "MaintenanceRequest", entityId: request.id });
-  await notifyManagers(propertyId, {
+  await notifyManagers(input.propertyId, {
     type: "maintenance.created",
     title: "New maintenance request",
     body: `${titleCase(input.category)}: ${input.title}`,
@@ -112,12 +98,70 @@ export async function createMaintenance(actor: Actor, input: MaintenanceInput) {
   return request;
 }
 
+// Student portal maintenance submission (via unique secure token)
+export async function createStudentPortalMaintenance(
+  studentId: string,
+  accessTokenId: string,
+  studentEmail: string,
+  input: { category: MaintenanceCategory; priority: MaintenancePriority; title: string; description: string },
+  photoKey?: string,
+) {
+  const allocation = await currentAllocation(studentId);
+  if (!allocation) throw new DomainError("You need a room allocation to submit a maintenance request.");
+
+  const request = await db.maintenanceRequest.create({
+    data: {
+      propertyId: allocation.bed.room.propertyId,
+      roomId: allocation.bed.roomId,
+      studentId,
+      category: input.category,
+      priority: input.priority,
+      title: input.title,
+      description: input.description,
+      status: MaintenanceStatus.REPORTED,
+      events: { create: { type: "STATUS_CHANGE", message: "Reported by student" } },
+      ...(photoKey ? { photos: { create: { stage: MaintenancePhotoStage.REPORTED, storageKey: photoKey } } } : {}),
+    },
+  });
+
+  await db.auditLog.create({
+    data: {
+      accessTokenId,
+      actorLabel: studentEmail,
+      action: "maintenance.reported",
+      entityType: "MaintenanceRequest",
+      entityId: request.id,
+    },
+  });
+
+  await notifyManagers(request.propertyId, {
+    type: "maintenance.created",
+    title: "New student maintenance request",
+    body: `${titleCase(input.category)}: ${input.title}`,
+    link: `/bo/maintenance/${request.id}`,
+    dedupeKey: `maintenance:${request.id}`,
+  });
+  return request;
+}
+
+export async function studentPortalMaintenanceList(studentId: string) {
+  return db.maintenanceRequest.findMany({
+    where: { studentId },
+    include: {
+      property: { select: { name: true } },
+      room: { select: { roomNumber: true } },
+      photos: true,
+      events: { where: { isInternal: false }, orderBy: { createdAt: "asc" } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+// Status workflow per PDF Section 10: Reported -> Reviewed -> In Progress -> Resolved -> Closed
 const NEXT: Record<MaintenanceStatus, MaintenanceStatus[]> = {
-  SUBMITTED: ["UNDER_REVIEW", "ASSIGNED"],
-  UNDER_REVIEW: ["ASSIGNED", "RESOLVED"],
-  ASSIGNED: ["IN_PROGRESS", "UNDER_REVIEW"],
-  IN_PROGRESS: ["WAITING_FOR_PARTS", "RESOLVED"],
-  WAITING_FOR_PARTS: ["IN_PROGRESS", "RESOLVED"],
+  REPORTED: ["REVIEWED", "IN_PROGRESS"],
+  REVIEWED: ["IN_PROGRESS", "RESOLVED"],
+  IN_PROGRESS: ["RESOLVED", "REVIEWED"],
   RESOLVED: ["CLOSED", "IN_PROGRESS"],
   CLOSED: [],
 };
@@ -131,14 +175,13 @@ async function managed(actor: Actor, id: string) {
   return request;
 }
 
-async function tellStudent(request: { id: string; studentId: string | null; student: { userId: string } | null; title: string }, status: MaintenanceStatus, key: string) {
-  if (!request.student) return;
+async function tellStudent(request: { id: string; studentId: string | null; title: string }, status: MaintenanceStatus, key: string) {
+  if (!request.studentId) return;
   await notify({
-    userId: request.student.userId,
+    studentId: request.studentId,
     type: "maintenance.updated",
     title: "Maintenance update",
     body: `"${request.title}" is now: ${titleCase(status)}.`,
-    link: `/student/maintenance/${request.id}`,
     dedupeKey: key,
   });
 }
@@ -146,8 +189,9 @@ async function tellStudent(request: { id: string; studentId: string | null; stud
 export async function updateMaintenanceStatus(actor: Actor, id: string, status: MaintenanceStatus) {
   const request = await managed(actor, id);
   if (!NEXT[request.status].includes(status)) throw new ConflictError(`Cannot move from ${titleCase(request.status)} to ${titleCase(status)}.`);
-  if (status === "ASSIGNED" && !request.assignments.some((a) => !a.releasedAt)) throw new DomainError("Assign a technician first.");
-  if (status === "RESOLVED" && !request.photos.some((p) => p.stage === "COMPLETION")) throw new DomainError("Upload a completion photo first.");
+  if (status === "RESOLVED" && !request.photos.some((p) => p.stage === "COMPLETION")) {
+    throw new DomainError("Upload a resolution photo first.");
+  }
   const { count } = await db.maintenanceRequest.updateMany({
     where: { id, status: request.status },
     data: {
@@ -174,15 +218,15 @@ export async function setMaintenancePriority(actor: Actor, id: string, priority:
 export async function assignTechnician(actor: Actor, id: string, input: { technicianName: string; technicianPhone?: string }) {
   const request = await managed(actor, id);
   if (request.status === "CLOSED") throw new ConflictError("This request is closed.");
-  const moves = request.status === "SUBMITTED" || request.status === "UNDER_REVIEW";
+  const moves = request.status === "REPORTED";
   await db.$transaction([
     db.maintenanceAssignment.updateMany({ where: { requestId: id, releasedAt: null }, data: { releasedAt: new Date() } }),
     db.maintenanceAssignment.create({ data: { requestId: id, ...input } }),
-    db.maintenanceRequest.update({ where: { id }, data: moves ? { status: "ASSIGNED" } : {} }),
+    db.maintenanceRequest.update({ where: { id }, data: moves ? { status: "REVIEWED" } : {} }),
     db.maintenanceEvent.create({ data: { requestId: id, actorId: actor.userId, type: "ASSIGNMENT", message: `Assigned to ${input.technicianName}` } }),
   ]);
   await audit(actor, { action: "maintenance.assigned", entityType: "MaintenanceRequest", entityId: id });
-  if (moves) await tellStudent(request, "ASSIGNED", `maintenance-assigned:${id}:${request.assignments.length}`);
+  if (moves) await tellStudent(request, "REVIEWED", `maintenance-assigned:${id}:${request.assignments.length}`);
 }
 
 export async function addMaintenanceNote(actor: Actor, id: string, message: string, isInternal: boolean) {

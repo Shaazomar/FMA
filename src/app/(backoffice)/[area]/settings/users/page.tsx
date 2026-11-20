@@ -21,13 +21,13 @@ export default async function UsersPage({ params, searchParams }: AreaProps) {
   const roles = enumOptions(RoleName, titleCase);
   return (
     <>
-      <PageHeader title="Users" />
-      <Panel title="Invite user" description="They receive a single-use link to set their password. Pending invitations are on the Invitations tab." className="mb-4">
+      <PageHeader title="Admin & Manager Users" />
+      <Panel title="Invite Admin or Manager" description="They receive a single-use link to set their password." className="mb-4">
         <ActionForm action={createUser} submit="Create and invite" reset className="sm:grid-cols-4">
           <Field name="name" label="Name" required />
           <Field name="email" label="Email" type="email" required />
           <Field name="phone" label="Phone" />
-          <Field name="role" label="Role" required options={roles.filter((r) => r.value !== "LANDLORD")} hint="Add landlords from the Landlords page." />
+          <Field name="role" label="Role" required options={roles} defaultValue="MANAGER" />
         </ActionForm>
       </Panel>
       <Panel flush>
@@ -40,7 +40,7 @@ export default async function UsersPage({ params, searchParams }: AreaProps) {
           searchPlaceholder="Search users"
           filters={[{ name: "role", label: "Role", options: roles }]}
           columns={[
-            { key: "name", label: "Name", sortKey: "name", render: (u) => <span className="font-medium text-primary">{u.name}</span> },
+            { key: "name", label: "Name", sortKey: "name", render: (u) => <span className="font-medium text-[#10102F]">{u.name}</span> },
             { key: "email", label: "Email", sortKey: "email", hideOnMobile: true, render: (u) => u.email },
             { key: "role", label: "Role", render: (u) => titleCase(u.roles[0]?.role.name ?? "") },
             {
@@ -65,7 +65,7 @@ export default async function UsersPage({ params, searchParams }: AreaProps) {
                       <input type="hidden" name="id" value={u.id} />
                       <Field name="role" label="Role" options={roles} defaultValue={u.roles[0]?.role.name} />
                     </ActionForm>
-                    {u.roles[0]?.role.name === "STAFF" && (
+                    {u.roles[0]?.role.name === "MANAGER" && (
                       <ActionForm action={setProperties} submit="Save properties">
                         <input type="hidden" name="id" value={u.id} />
                         <fieldset className="grid gap-1 text-sm">
@@ -76,8 +76,8 @@ export default async function UsersPage({ params, searchParams }: AreaProps) {
                         </fieldset>
                       </ActionForm>
                     )}
-                    <ActionButton action={revokeSessions} fields={{ id: u.id }} confirm={{ title: `Sign ${u.name} out everywhere?`, description: "All of their sessions end now. They can sign in again.", label: "Revoke sessions" }}>Revoke sessions</ActionButton>
-                    <ActionButton action={setActive} fields={{ id: u.id, active: String(!u.isActive) }} variant={u.isActive ? "destructive" : "outline"} confirm={u.isActive ? { title: "Suspend this user?", description: "They are signed out immediately and cannot sign in until reactivated.", label: "Suspend" } : undefined}>{u.isActive ? "Suspend" : "Reactivate"}</ActionButton>
+                    <ActionButton action={revokeSessions} fields={{ id: u.id }} confirm={{ title: `Sign ${u.name} out everywhere?`, description: "All of their sessions end now.", label: "Revoke sessions" }}>Revoke sessions</ActionButton>
+                    <ActionButton action={setActive} fields={{ id: u.id, active: String(!u.isActive) }} variant={u.isActive ? "destructive" : "outline"}>{u.isActive ? "Suspend" : "Reactivate"}</ActionButton>
                   </div>
                 </details>
               ),

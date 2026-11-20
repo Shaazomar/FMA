@@ -2,7 +2,7 @@ import "server-only";
 import { audit } from "@/lib/audit";
 import { randomUUID } from "node:crypto";
 import { db, type Tx } from "@/lib/database/client";
-import { ConflictError, DomainError, ForbiddenError, NotFoundError } from "@/lib/errors";
+import { ConflictError, DomainError, NotFoundError } from "@/lib/errors";
 import { addDays, formatDate, formatDateTime, formatMoney, isoDate, titleCase, todayIn } from "@/lib/format";
 import { datevCsv, getAccounting } from "@/lib/integrations/accounting";
 import { emitEvent } from "@/lib/integrations/automation";
@@ -11,7 +11,7 @@ import { getStorage } from "@/lib/integrations/storage";
 import { contains, enumFilter, type ListParams } from "@/lib/list";
 import { logger } from "@/lib/logger";
 import { assertCan, type Actor } from "@/lib/permissions/actor";
-import { invoiceScope, propertyScope, studentScope } from "@/lib/permissions/scope";
+import { depositScope, invoiceScope, propertyScope } from "@/lib/permissions/scope";
 import { renderReceipt } from "@/lib/pdf";
 import { getSettings } from "@/lib/settings";
 import { beginWebhook, finishWebhook } from "@/lib/webhooks";
@@ -19,11 +19,11 @@ import { notify, notifyManagers } from "@/modules/notifications/service";
 import { nextNumber } from "./numbering";
 import { billingPeriods, computeInvoiceStatus, dueDateFor, outstanding } from "./status";
 import { sha256 } from "@/lib/auth/crypto";
-import { InvoiceStatus, PaymentMethod, type TransactionProvider } from "@/generated/prisma/enums";
+import { DepositStatus, InvoiceStatus, PaymentMethod, type TransactionProvider } from "@/generated/prisma/enums";
 import type { Prisma } from "@/generated/prisma/client";
 
 const invoiceInclude = {
-  student: { include: { user: { select: { name: true, email: true } } } },
+  student: { select: { id: true, name: true, email: true } },
   property: { select: { id: true, name: true } },
 } satisfies Prisma.InvoiceInclude;
 
@@ -40,7 +40,7 @@ export async function listInvoices(actor: Actor, params: ListParams) {
       invoiceScope(actor),
       status ? { status } : {},
       propertyId ? { propertyId } : {},
-      params.q ? { OR: [{ number: contains(params.q) }, { student: { user: { name: contains(params.q) } } }] } : {},
+      params.q ? { OR: [{ number: contains(params.q) }, { student: { name: contains(params.q) } }] } : {},
     ],
   };
   const [rows, total] = await Promise.all([
@@ -75,12 +75,15 @@ export async function listPayments(actor: Actor, params: ListParams) {
   const propertyId = params.filter("property");
   const where: Prisma.PaymentWhereInput = {
     invoice: { AND: [invoiceScope(actor), propertyId ? { propertyId } : {}] },
-    ...(params.q ? { OR: [{ receiptNumber: contains(params.q) }, { invoice: { number: contains(params.q) } }, { student: { user: { name: contains(params.q) } } }] } : {}),
+    ...(params.q ? { OR: [{ receiptNumber: contains(params.q) }, { invoice: { number: contains(params.q) } }, { student: { name: contains(params.q) } }] } : {}),
   };
   const [rows, total] = await Promise.all([
     db.payment.findMany({
       where,
-      include: { invoice: { select: { id: true, number: true, currency: true, property: { select: { name: true } } } }, student: { include: { user: { select: { name: true } } } } },
+      include: {
+        invoice: { select: { id: true, number: true, currency: true, property: { select: { name: true } } } },
+        student: { select: { id: true, name: true } },
+      },
       orderBy: params.sort === "amount" ? { amount: params.dir } : { paidAt: params.dir },
       skip: params.skip,
       take: params.pageSize,
@@ -94,12 +97,12 @@ export async function listSchedules(actor: Actor, params: ListParams) {
   assertCan(actor, "rent.read");
   const where: Prisma.RentScheduleWhereInput = {
     agreement: { property: propertyScope(actor) },
-    ...(params.q ? { student: { user: { name: contains(params.q) } } } : {}),
+    ...(params.q ? { student: { name: contains(params.q) } } : {}),
   };
   const [rows, total] = await Promise.all([
     db.rentSchedule.findMany({
       where,
-      include: { student: { include: { user: { select: { name: true } } } }, agreement: { include: { property: { select: { name: true } } } } },
+      include: { student: { select: { id: true, name: true } }, agreement: { include: { property: { select: { name: true } } } } },
       orderBy: { startDate: "desc" },
       skip: params.skip,
       take: params.pageSize,
@@ -107,6 +110,55 @@ export async function listSchedules(actor: Actor, params: ListParams) {
     db.rentSchedule.count({ where }),
   ]);
   return { rows, total };
+}
+
+export async function listDeposits(actor: Actor) {
+  assertCan(actor, "rent.read");
+  return db.deposit.findMany({
+    where: depositScope(actor),
+    include: {
+      student: { select: { id: true, name: true } },
+      property: { select: { id: true, name: true } },
+      agreement: { select: { reference: true } },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+}
+
+export async function recordDepositPayment(actor: Actor, depositId: string) {
+  assertCan(actor, "rent.write");
+  const deposit = await db.deposit.findFirst({ where: { id: depositId, ...depositScope(actor) } });
+  if (!deposit) throw new NotFoundError();
+  if (deposit.status !== DepositStatus.PENDING) throw new ConflictError("Deposit has already been recorded.");
+  await db.deposit.update({
+    where: { id: depositId },
+    data: { amountPaid: deposit.amount, status: DepositStatus.HELD, paidAt: new Date() },
+  });
+  await audit(actor, { action: "deposit.received", entityType: "Deposit", entityId: depositId, metadata: { amount: deposit.amount } });
+}
+
+export async function settleDeposit(actor: Actor, depositId: string, deductions: number, notes?: string, reference?: string) {
+  assertCan(actor, "rent.write");
+  const deposit = await db.deposit.findFirst({ where: { id: depositId, ...depositScope(actor) } });
+  if (!deposit) throw new NotFoundError();
+  if (deposit.status !== DepositStatus.HELD) throw new ConflictError("Only held deposits can be settled.");
+  if (deductions < 0 || deductions > deposit.amountPaid) {
+    throw new DomainError("Deductions cannot exceed the held deposit.", { deductions: "Invalid deduction amount." });
+  }
+  const refundedAmount = deposit.amountPaid - deductions;
+  const status: DepositStatus =
+    refundedAmount === 0 && deductions > 0
+      ? DepositStatus.FORFEITED
+      : deductions > 0
+        ? DepositStatus.PARTIALLY_REFUNDED
+        : DepositStatus.REFUNDED;
+
+  await db.deposit.update({
+    where: { id: depositId },
+    data: { deductions, refundedAmount, status, settledAt: new Date(), deductionNotes: notes, refundReference: reference },
+  });
+  await audit(actor, { action: "deposit.settled", entityType: "Deposit", entityId: depositId, metadata: { deductions, refundedAmount } });
 }
 
 export async function updateSchedule(actor: Actor, id: string, input: { monthlyAmount: number; dueDay: number }) {
@@ -119,8 +171,6 @@ export async function updateSchedule(actor: Actor, id: string, input: { monthlyA
 
 // ------------------------------------------------------------------ Invoicing
 
-// Idempotent: the unique (rentScheduleId, periodStart) index means a retry or a
-// concurrent run cannot produce a second invoice for a month.
 export async function generateInvoices(today: Date, options: { scheduleId?: string; propertyWhere?: Prisma.PropertyWhereInput } = {}) {
   const settings = await getSettings();
   const horizon = addDays(today, settings.invoiceLeadDays);
@@ -133,7 +183,6 @@ export async function generateInvoices(today: Date, options: { scheduleId?: stri
     },
     include: {
       agreement: { include: { property: { select: { id: true, name: true } } } },
-      student: { select: { userId: true } },
       invoices: { select: { periodStart: true } },
     },
   });
@@ -166,11 +215,10 @@ export async function generateInvoices(today: Date, options: { scheduleId?: stri
       if (count === 0) continue;
       created.push(number);
       await notify({
-        userId: schedule.student.userId,
+        studentId: schedule.studentId,
         type: "invoice.created",
         title: `Rent invoice ${number}`,
         body: `Your rent of ${formatMoney(schedule.monthlyAmount, schedule.currency)} is due on ${formatDate(dueDate)}.`,
-        link: "/student/payments",
         dedupeKey: `invoice:${schedule.id}:${isoDate(period.periodStart)}`,
       });
     }
@@ -185,25 +233,23 @@ export async function runInvoiceGeneration(actor: Actor) {
   return result;
 }
 
-// Overdue workflow: marks past-due invoices and sends each reminder threshold once.
 export async function processOverdue(today: Date) {
   const settings = await getSettings();
   const marked = await db.invoice.updateMany({
     where: { status: { in: ["PENDING", "PARTIALLY_PAID", "FAILED"] }, dueDate: { lt: today } },
     data: { status: "OVERDUE" },
   });
-  const overdue = await db.invoice.findMany({ where: { status: "OVERDUE" }, include: { student: { select: { userId: true } } } });
+  const overdue = await db.invoice.findMany({ where: { status: "OVERDUE" } });
   const thresholds = [...settings.reminderDays].sort((a, b) => b - a);
   for (const invoice of overdue) {
     const days = Math.floor((today.getTime() - invoice.dueDate.getTime()) / 86_400_000);
     const threshold = thresholds.find((t) => days >= t);
     if (threshold === undefined) continue;
     await notify({
-      userId: invoice.student.userId,
+      studentId: invoice.studentId,
       type: "invoice.overdue",
       title: `Rent overdue: ${invoice.number}`,
-      body: `${formatMoney(outstanding(invoice), invoice.currency)} was due on ${formatDate(invoice.dueDate)}. Please pay as soon as you can.`,
-      link: `/student/payments/${invoice.id}`,
+      body: `${formatMoney(outstanding(invoice), invoice.currency)} was due on ${formatDate(invoice.dueDate)}. Please arrange payment promptly.`,
       dedupeKey: `overdue:${invoice.id}:${threshold}`,
     });
   }
@@ -214,16 +260,14 @@ export async function sendReminders(actor: Actor, ids: string[]) {
   assertCan(actor, "rent.write");
   const invoices = await db.invoice.findMany({
     where: { AND: [{ id: { in: ids } }, invoiceScope(actor), { status: { in: ["PENDING", "PARTIALLY_PAID", "OVERDUE", "FAILED"] } }] },
-    include: { student: { select: { userId: true } } },
   });
   const day = isoDate(new Date());
   await notify(
     invoices.map((invoice) => ({
-      userId: invoice.student.userId,
+      studentId: invoice.studentId,
       type: "invoice.reminder",
       title: `Rent reminder: ${invoice.number}`,
       body: `${formatMoney(outstanding(invoice), invoice.currency)} is outstanding, due ${formatDate(invoice.dueDate)}.`,
-      link: `/student/payments/${invoice.id}`,
       dedupeKey: `reminder:${invoice.id}:${day}`,
     })),
   );
@@ -242,13 +286,9 @@ type Settlement = {
   recordedById?: string;
 };
 
-// All balance changes pass through this function, inside a transaction, with
-// the invoice row locked so concurrent settlements serialize.
 async function applyPayment(tx: Tx, settlement: Settlement, receiptNumber: string, today: Date) {
   await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${settlement.invoiceId} FOR UPDATE`;
   const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: settlement.invoiceId } });
-  // Money already taken by a provider is always recorded. The cap keeps the
-  // invoice balance valid; the excess is flagged for a manual refund.
   const applied = Math.min(settlement.amount, outstanding(invoice));
   const payment = await tx.payment.create({
     data: {
@@ -277,14 +317,14 @@ export async function issueReceipt(paymentId: string) {
   if (existing) return existing;
   const payment = await db.payment.findUniqueOrThrow({
     where: { id: paymentId },
-    include: { invoice: { include: { property: { select: { id: true, name: true } } } }, student: { include: { user: { select: { name: true, id: true } } } } },
+    include: { invoice: { include: { property: { select: { id: true, name: true } } } }, student: { select: { id: true, name: true } } },
   });
   const settings = await getSettings();
   const pdf = await renderReceipt({
     organization: settings.organizationName,
     receiptNumber: payment.receiptNumber,
     invoiceNumber: payment.invoice.number,
-    student: payment.student.user.name,
+    student: payment.student.name,
     property: payment.invoice.property.name,
     description: payment.invoice.description,
     amount: formatMoney(payment.amount, payment.currency),
@@ -318,13 +358,12 @@ export async function issueReceipt(paymentId: string) {
 
 async function afterSettlement(paymentId: string, invoiceNumber: string, excess: number) {
   await issueReceipt(paymentId);
-  const payment = await db.payment.findUniqueOrThrow({ where: { id: paymentId }, include: { student: { select: { userId: true } }, invoice: { select: { id: true, propertyId: true } } } });
+  const payment = await db.payment.findUniqueOrThrow({ where: { id: paymentId }, include: { invoice: { select: { id: true, propertyId: true } } } });
   await notify({
-    userId: payment.student.userId,
+    studentId: payment.studentId,
     type: "payment.received",
     title: "Payment received",
-    body: `We received ${formatMoney(payment.amount, payment.currency)} for invoice ${invoiceNumber}. Your receipt is ready.`,
-    link: `/student/payments/${payment.invoiceId}`,
+    body: `We received ${formatMoney(payment.amount, payment.currency)} for invoice ${invoiceNumber}. Your receipt is ready in your student portal.`,
     dedupeKey: `payment:${paymentId}`,
   });
   if (excess > 0) {
@@ -345,7 +384,7 @@ export async function recordManualPayment(
   input: { invoiceId: string; amount: number; method: PaymentMethod; reference?: string; paidAt: Date },
 ) {
   assertCan(actor, "rent.write");
-  if (input.method === PaymentMethod.CARD) throw new DomainError("Card payments are recorded automatically by the payment provider.");
+  if (input.method === PaymentMethod.CARD) throw new DomainError("Card payments are recorded automatically by the payment gateway.");
   const invoice = await getInvoice(actor, input.invoiceId);
   if (input.amount <= 0) throw new DomainError("Enter an amount above zero.", { amount: "Enter an amount above zero." });
   if (input.amount > outstanding(invoice)) {
@@ -381,41 +420,6 @@ export async function recordManualPayment(
   return payment;
 }
 
-export async function startCheckout(actor: Actor, input: { invoiceId: string; amount: number }) {
-  assertCan(actor, "payments.pay");
-  const invoice = await db.invoice.findFirst({ where: { id: input.invoiceId, studentId: actor.studentId ?? "__none__" } });
-  if (!invoice) throw new NotFoundError();
-  const balance = outstanding(invoice);
-  if (balance === 0) throw new ConflictError("This invoice is already paid.");
-  if (input.amount <= 0 || input.amount > balance) {
-    throw new DomainError("Enter an amount up to the outstanding balance.", { amount: `Up to ${formatMoney(balance, invoice.currency)}.` });
-  }
-  const gateway = getPaymentGateway();
-  const transactionId = randomUUID();
-  const { providerRef, url } = await gateway.createCheckout({
-    transactionId,
-    invoiceId: invoice.id,
-    description: invoice.description,
-    amount: input.amount,
-    currency: invoice.currency,
-    customerEmail: actor.email,
-  });
-  await db.paymentTransaction.create({
-    data: {
-      id: transactionId,
-      invoiceId: invoice.id,
-      provider: gateway.key as TransactionProvider,
-      providerRef,
-      amount: input.amount,
-      currency: invoice.currency,
-      initiatedById: actor.userId,
-    },
-  });
-  return { url };
-}
-
-// Only this function, called from the signature-verified webhook route, marks
-// an online payment successful. The success redirect only displays state.
 export async function handlePaymentWebhook(rawBody: string, headers: Headers) {
   const gateway = getPaymentGateway();
   const event = await gateway.parseWebhook(rawBody, headers);
@@ -447,7 +451,6 @@ async function settleTransaction(transactionId: string) {
   const today = await businessToday();
   const receiptNumber = await nextNumber("receipt");
   const result = await db.$transaction(async (tx) => {
-    // The status change is the idempotency gate. Payment.transactionId is unique as a second guard.
     const { count } = await tx.paymentTransaction.updateMany({
       where: { id: transactionId, status: { not: "SUCCEEDED" } },
       data: { status: "SUCCEEDED", failureMessage: null },
@@ -468,7 +471,7 @@ async function settleTransaction(transactionId: string) {
 
 async function failTransaction(transactionId: string, status: "FAILED" | "EXPIRED", message?: string) {
   const today = await businessToday();
-  const transaction = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId }, include: { invoice: { include: { student: { select: { userId: true } } } } } });
+  const transaction = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId }, include: { invoice: true } });
   const { count } = await db.paymentTransaction.updateMany({ where: { id: transactionId, status: "PENDING" }, data: { status, failureMessage: message } });
   if (count === 0 || status === "EXPIRED") return;
   const { invoice } = transaction;
@@ -477,20 +480,18 @@ async function failTransaction(transactionId: string, status: "FAILED" | "EXPIRE
     data: { status: computeInvoiceStatus({ ...invoice, lastAttemptFailed: true }, today) },
   });
   await notify({
-    userId: invoice.student.userId,
+    studentId: invoice.studentId,
     type: "payment.failed",
     title: "Payment failed",
-    body: `Your payment for invoice ${invoice.number} did not go through. You have not been charged. Please try again.`,
-    link: `/student/payments/${invoice.id}`,
+    body: `Your payment for invoice ${invoice.number} did not go through. You have not been charged.`,
     dedupeKey: `payment-failed:${transactionId}`,
   });
 }
 
 export async function refundPayment(actor: Actor, paymentId: string) {
   assertCan(actor, "payments.refund");
-  const payment = await db.payment.findFirst({ where: { id: paymentId, invoice: invoiceScope(actor) }, include: { transaction: true, invoice: true, student: { select: { userId: true } } } });
+  const payment = await db.payment.findFirst({ where: { id: paymentId, invoice: invoiceScope(actor) }, include: { transaction: true, invoice: true } });
   if (!payment) throw new NotFoundError();
-  // Claiming first means a double click cannot refund twice at the provider.
   const claim = await db.payment.updateMany({ where: { id: paymentId, status: "COMPLETED" }, data: { status: "REFUNDED", refundedAt: new Date() } });
   if (claim.count === 0) throw new ConflictError("This payment has already been refunded.");
   const provider = payment.transaction?.provider;
@@ -527,24 +528,33 @@ export async function refundPayment(actor: Actor, paymentId: string) {
     await audit(actor, { action: "payment.refunded", entityType: "Payment", entityId: paymentId, metadata: { amount: payment.amount } }, tx);
   });
   await notify({
-    userId: payment.student.userId,
+    studentId: payment.studentId,
     type: "payment.refunded",
     title: "Payment refunded",
     body: `${formatMoney(payment.amount, payment.currency)} for invoice ${payment.invoice.number} has been refunded.`,
-    link: `/student/payments/${payment.invoiceId}`,
     dedupeKey: `refund:${paymentId}`,
   });
 }
 
-// ------------------------------------------------------------------ Student and accounting
+// ------------------------------------------------------------------ Portal & Accounting
 
-export async function studentFinancials(actor: Actor) {
-  if (!actor.studentId) throw new ForbiddenError();
-  const [open, next] = await Promise.all([
-    db.invoice.findMany({ where: { studentId: actor.studentId, status: { notIn: ["PAID", "REFUNDED"] } } }),
-    db.invoice.findFirst({ where: { studentId: actor.studentId, status: { notIn: ["PAID", "REFUNDED"] } }, orderBy: { dueDate: "asc" } }),
+export async function studentPortalFinancials(studentId: string) {
+  const [invoices, payments, deposits, schedule] = await Promise.all([
+    db.invoice.findMany({ where: { studentId }, include: { property: { select: { name: true } } }, orderBy: { dueDate: "desc" } }),
+    db.payment.findMany({ where: { studentId }, include: { invoice: { select: { number: true } } }, orderBy: { paidAt: "desc" } }),
+    db.deposit.findMany({ where: { studentId }, include: { property: { select: { name: true } } }, orderBy: { createdAt: "desc" } }),
+    db.rentSchedule.findFirst({ where: { studentId, isActive: true }, orderBy: { startDate: "desc" } }),
   ]);
-  return { outstanding: open.reduce((sum, i) => sum + outstanding(i), 0), next };
+  const open = invoices.filter((i) => !["PAID", "REFUNDED"].includes(i.status));
+  const next = [...open].sort((a, b) => a.dueDate.getTime() - b.dueDate.getTime())[0] ?? null;
+  return {
+    invoices,
+    payments,
+    deposits,
+    schedule,
+    outstanding: open.reduce((sum, i) => sum + outstanding(i), 0),
+    next,
+  };
 }
 
 export async function receiptDocumentFor(actor: Actor, paymentId: string) {
@@ -553,19 +563,21 @@ export async function receiptDocumentFor(actor: Actor, paymentId: string) {
   return issueReceipt(paymentId);
 }
 
-export async function studentScopeInvoices(actor: Actor) {
-  return db.invoice.count({ where: { student: studentScope(actor) } });
+export async function portalReceiptDocumentFor(studentId: string, paymentId: string) {
+  const payment = await db.payment.findFirst({ where: { id: paymentId, studentId } });
+  if (!payment) throw new NotFoundError();
+  return issueReceipt(paymentId);
 }
 
 export async function syncAccounting(actor: Actor) {
   assertCan(actor, "settings.manage");
   const provider = getAccounting();
   const [invoices, payments] = await Promise.all([
-    db.invoice.findMany({ where: { accountingSyncedAt: null }, include: { student: { include: { user: { select: { name: true } } } } }, take: 100 }),
+    db.invoice.findMany({ where: { accountingSyncedAt: null }, include: { student: { select: { name: true } } }, take: 100 }),
     db.payment.findMany({ where: { accountingSyncedAt: null, status: "COMPLETED" }, include: { invoice: { select: { number: true } } }, take: 100 }),
   ]);
   await provider.sync(
-    invoices.map((i) => ({ number: i.number, contact: i.student.user.name, description: i.description, amount: i.amount, currency: i.currency, issueDate: i.issueDate, dueDate: i.dueDate })),
+    invoices.map((i) => ({ number: i.number, contact: i.student.name, description: i.description, amount: i.amount, currency: i.currency, issueDate: i.issueDate, dueDate: i.dueDate })),
     payments.map((p) => ({ receiptNumber: p.receiptNumber, invoiceNumber: p.invoice.number, amount: p.amount, currency: p.currency, paidAt: p.paidAt })),
   );
   if (provider.pushes) {
@@ -583,10 +595,10 @@ export async function datevExport(actor: Actor, from: Date, to: Date) {
   assertCan(actor, "settings.manage");
   const payments = await db.payment.findMany({
     where: { status: "COMPLETED", paidAt: { gte: from, lt: to } },
-    include: { invoice: { select: { number: true } }, student: { include: { user: { select: { name: true } } } } },
+    include: { invoice: { select: { number: true } }, student: { select: { name: true } } },
     orderBy: { paidAt: "asc" },
   });
   return datevCsv(
-    payments.map((p) => ({ receiptNumber: p.receiptNumber, invoiceNumber: p.invoice.number, amount: p.amount, currency: p.currency, paidAt: p.paidAt, contact: p.student.user.name })),
+    payments.map((p) => ({ receiptNumber: p.receiptNumber, invoiceNumber: p.invoice.number, amount: p.amount, currency: p.currency, paidAt: p.paidAt, contact: p.student.name })),
   );
 }

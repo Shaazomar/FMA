@@ -6,11 +6,11 @@ import "./globals.css";
 const publicSans = Public_Sans({ variable: "--font-public-sans", subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: { default: "Student Accommodation Management", template: "%s · Student Accommodation" },
-  description: "Manage student accommodation, rent, cleaning, maintenance and contracts.",
+  title: { default: "Find Me Accommodation", template: "%s · Find Me Accommodation" },
+  description: "Find Me Accommodation – Student Accommodation Management System.",
 };
 
-export const viewport: Viewport = { themeColor: "#12264a" };
+export const viewport: Viewport = { themeColor: "#10102F" };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (

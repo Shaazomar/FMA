@@ -5,6 +5,7 @@ const SEQUENCES = {
   invoice: ["invoice_number_seq", "INV"],
   receipt: ["receipt_number_seq", "RCT"],
   agreement: ["agreement_number_seq", "AGR"],
+  contract: ["contract_number_seq", "CTR"],
 } as const;
 
 export async function nextNumber(kind: keyof typeof SEQUENCES) {

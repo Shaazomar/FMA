@@ -10,12 +10,13 @@ import { NotificationChannel, RoleName } from "@/generated/prisma/enums";
 import type { Notification } from "@/generated/prisma/client";
 
 export type Notice = {
-  userId: string;
+  userId?: string;
+  studentId?: string;
+  landlordId?: string;
   type: string;
   title: string;
   body: string;
   link?: string;
-  // The same key for the same user and channel never produces a second message.
   dedupeKey: string;
 };
 
@@ -24,22 +25,63 @@ const MAX_ATTEMPTS = 5;
 export async function notify(notices: Notice | Notice[]) {
   const list = Array.isArray(notices) ? notices : [notices];
   if (list.length === 0) return;
-  const users = await db.user.findMany({
-    where: { id: { in: [...new Set(list.map((n) => n.userId))] }, isActive: true },
-    select: { id: true, phone: true, whatsappOptIn: true },
-  });
-  const byId = new Map(users.map((u) => [u.id, u]));
+
+  const userIds = [...new Set(list.map((n) => n.userId).filter((v): v is string => Boolean(v)))];
+  const studentIds = [...new Set(list.map((n) => n.studentId).filter((v): v is string => Boolean(v)))];
+  const landlordIds = [...new Set(list.map((n) => n.landlordId).filter((v): v is string => Boolean(v)))];
+
+  const [users, students, landlords] = await Promise.all([
+    userIds.length ? db.user.findMany({ where: { id: { in: userIds }, isActive: true }, select: { id: true, phone: true, whatsappOptIn: true } }) : [],
+    studentIds.length ? db.student.findMany({ where: { id: { in: studentIds } }, select: { id: true, phone: true, whatsappOptIn: true } }) : [],
+    landlordIds.length ? db.landlord.findMany({ where: { id: { in: landlordIds }, archivedAt: null }, select: { id: true, phone: true } }) : [],
+  ]);
+
+  const userMap = new Map(users.map((u) => [u.id, u]));
+  const studentMap = new Map(students.map((s) => [s.id, s]));
+  const landlordMap = new Map(landlords.map((l) => [l.id, l]));
   const now = new Date();
+
   const rows = list.flatMap((notice) => {
-    const user = byId.get(notice.userId);
-    if (!user) return [];
-    const base = { ...notice };
-    return [
-      { ...base, channel: NotificationChannel.IN_APP, status: "SENT" as const, sentAt: now },
-      { ...base, channel: NotificationChannel.EMAIL, status: "PENDING" as const },
-      ...(user.whatsappOptIn && user.phone ? [{ ...base, channel: NotificationChannel.WHATSAPP, status: "PENDING" as const }] : []),
-    ];
+    const base = {
+      userId: notice.userId,
+      studentId: notice.studentId,
+      landlordId: notice.landlordId,
+      type: notice.type,
+      title: notice.title,
+      body: notice.body,
+      link: notice.link,
+      dedupeKey: notice.dedupeKey,
+    };
+    if (notice.userId) {
+      const user = userMap.get(notice.userId);
+      if (!user) return [];
+      return [
+        { ...base, channel: NotificationChannel.IN_APP, status: "SENT" as const, sentAt: now },
+        { ...base, channel: NotificationChannel.EMAIL, status: "PENDING" as const },
+        ...(user.whatsappOptIn && user.phone ? [{ ...base, channel: NotificationChannel.WHATSAPP, status: "PENDING" as const }] : []),
+      ];
+    }
+    if (notice.studentId) {
+      const student = studentMap.get(notice.studentId);
+      if (!student) return [];
+      return [
+        { ...base, channel: NotificationChannel.IN_APP, status: "SENT" as const, sentAt: now },
+        { ...base, channel: NotificationChannel.EMAIL, status: "PENDING" as const },
+        ...(student.whatsappOptIn && student.phone ? [{ ...base, channel: NotificationChannel.WHATSAPP, status: "PENDING" as const }] : []),
+      ];
+    }
+    if (notice.landlordId) {
+      const landlord = landlordMap.get(notice.landlordId);
+      if (!landlord) return [];
+      return [
+        { ...base, channel: NotificationChannel.IN_APP, status: "SENT" as const, sentAt: now },
+        { ...base, channel: NotificationChannel.EMAIL, status: "PENDING" as const },
+      ];
+    }
+    return [];
   });
+
+  if (rows.length === 0) return;
   await db.notification.createMany({ data: rows, skipDuplicates: true });
   await deliverNotifications(25);
 }
@@ -58,18 +100,19 @@ export async function propertyManagers(propertyId: string | null) {
   return users.map((u) => u.id);
 }
 
-export async function notifyManagers(propertyId: string | null, notice: Omit<Notice, "userId">) {
+export async function notifyManagers(propertyId: string | null, notice: Omit<Notice, "userId" | "studentId" | "landlordId">) {
   const ids = await propertyManagers(propertyId);
   await notify(ids.map((userId) => ({ ...notice, userId })));
 }
 
-// Outbox delivery. A failure never fails the business action that queued the
-// message; the job retries with backoff. The conditional update claims a row
-// so overlapping runs cannot send it twice.
 export async function deliverNotifications(limit = 100) {
   const pending = await db.notification.findMany({
     where: { status: "PENDING", OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }] },
-    include: { user: { select: { email: true, phone: true } } },
+    include: {
+      user: { select: { email: true, phone: true } },
+      student: { select: { email: true, phone: true } },
+      landlord: { select: { email: true, phone: true } },
+    },
     orderBy: { createdAt: "asc" },
     take: limit,
   });
@@ -80,11 +123,13 @@ export async function deliverNotifications(limit = 100) {
       data: { attempts: { increment: 1 }, nextAttemptAt: new Date(Date.now() + 60_000 * 2 ** n.attempts) },
     });
     if (claim.count === 0) continue;
+    const recipient = n.user ?? n.student ?? n.landlord;
+    if (!recipient) continue;
     try {
       const url = n.link ? `${appUrl()}${n.link}` : null;
       const text = url ? `${n.body}\n\n${url}` : n.body;
-      if (n.channel === "EMAIL") await getEmailProvider().send({ to: n.user.email, subject: n.title, text });
-      if (n.channel === "WHATSAPP" && n.user.phone) await getWhatsAppProvider().send(n.user.phone, `${n.title}\n${text}`);
+      if (n.channel === "EMAIL") await getEmailProvider().send({ to: recipient.email, subject: n.title, text });
+      if (n.channel === "WHATSAPP" && recipient.phone) await getWhatsAppProvider().send(recipient.phone, `${n.title}\n${text}`);
       await db.notification.update({ where: { id: n.id }, data: { status: "SENT", sentAt: new Date(), lastError: null } });
       sent++;
     } catch (error) {
@@ -124,5 +169,13 @@ export async function markRead(actor: Actor, id?: string) {
   await db.notification.updateMany({
     where: { userId: actor.userId, channel: "IN_APP", readAt: null, ...(id ? { id } : {}) },
     data: { readAt: new Date() },
+  });
+}
+
+export async function portalNotifications(target: { studentId?: string; landlordId?: string }, take = 10) {
+  return db.notification.findMany({
+    where: { ...target, channel: NotificationChannel.IN_APP },
+    orderBy: { createdAt: "desc" },
+    take,
   });
 }

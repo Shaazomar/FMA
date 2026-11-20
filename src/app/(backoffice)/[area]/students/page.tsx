@@ -17,7 +17,7 @@ export default async function StudentsPage({ params, searchParams }: AreaProps) 
   const { rows, total } = await listStudents(actor, list);
   return (
     <>
-      <PageHeader title="Students" description="Everyone registered or staying with you." actions={<LinkButton href={`${base}/students/new`}>Register student</LinkButton>} />
+      <PageHeader title="Students" description="All prospective, allocated and active students. Students access the system via unique secure links." actions={<LinkButton href={`${base}/students/new`}>Register student</LinkButton>} />
       <Panel flush>
         <DataTable
           basePath={`${base}/students`}
@@ -29,8 +29,8 @@ export default async function StudentsPage({ params, searchParams }: AreaProps) 
           filters={[{ name: "status", label: "Status", options: enumOptions(StudentStatus, titleCase) }]}
           emptyTitle="No students yet"
           columns={[
-            { key: "name", label: "Name", sortKey: "name", render: (s) => <Link href={`${base}/students/${s.id}`} className="font-medium text-primary hover:underline">{s.user.name}</Link> },
-            { key: "email", label: "Email", hideOnMobile: true, render: (s) => s.user.email },
+            { key: "name", label: "Name", sortKey: "name", render: (s) => <Link href={`${base}/students/${s.id}`} className="font-medium text-[#10102F] hover:text-brand hover:underline">{s.name}</Link> },
+            { key: "email", label: "Email", hideOnMobile: true, render: (s) => s.email },
             { key: "institution", label: "Institution", hideOnMobile: true, render: (s) => s.institution ?? "—" },
             { key: "status", label: "Status", render: (s) => <StatusBadge status={s.status} /> },
             { key: "created", label: "Registered", sortKey: "createdAt", hideOnMobile: true, render: (s) => formatDate(s.createdAt) },

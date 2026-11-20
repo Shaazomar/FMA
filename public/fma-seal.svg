@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <circle cx="60" cy="60" r="54" stroke="#10102F" stroke-width="3"/>
+  <circle cx="60" cy="60" r="46" stroke="#FF454B" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <path d="M60 32L42 46V66H52V54H68V66H78V46L60 32Z" fill="#10102F"/>
+  <text x="60" y="80" text-anchor="middle" font-family="sans-serif" font-size="8.5" font-weight="700" fill="#10102F">FIND ME ACCOMMODATION</text>
+  <text x="60" y="92" text-anchor="middle" font-family="sans-serif" font-size="6.5" font-weight="600" fill="#FF454B">VERIFIED SEAL</text>
+</svg>

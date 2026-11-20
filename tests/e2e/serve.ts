@@ -23,7 +23,8 @@ async function main() {
   };
   execSync("npx prisma migrate deploy", { env, stdio: "pipe" });
   execSync("npx tsx prisma/seed.ts", { env, stdio: "pipe" });
-  const server = spawn("npx", ["next", "start", "-p", String(E2E_PORT)], { env: { ...env, NODE_ENV: "production" }, stdio: "inherit" });
+  const nextBin = path.resolve("node_modules/next/dist/bin/next");
+  const server = spawn(process.execPath, [nextBin, "start", "-p", String(E2E_PORT)], { env: { ...env, NODE_ENV: "production" }, stdio: "inherit" });
   const stop = async () => {
     server.kill();
     await pg.stop();

@@ -2,13 +2,16 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { ActionButton, ActionForm } from "@/components/forms/form";
 import { LandlordFields } from "@/components/forms/landlord-fields";
-import { EmptyState, Facts, PageHeader, Panel } from "@/components/layout/page";
+import { AccessLinkPanel } from "@/components/layout/access-link-panel";
+import { EmptyState, Facts, LinkButton, PageHeader, Panel } from "@/components/layout/page";
+import { StatusBadge } from "@/components/ui/status-badge";
 import { backOffice, type RecordProps } from "@/lib/backoffice";
+import { formatMoney } from "@/lib/format";
 import { load } from "@/lib/load";
 import { can } from "@/lib/permissions/actor";
 import { archiveLandlord, updateLandlord } from "@/modules/landlords/actions";
 import { getLandlord } from "@/modules/landlords/service";
-import { InvitationPanel } from "@/components/layout/invitation-panel";
+import { AccessSubjectType } from "@/generated/prisma/enums";
 
 export const metadata: Metadata = { title: "Landlord" };
 
@@ -17,29 +20,106 @@ export default async function LandlordPage({ params }: RecordProps) {
   const { id } = await params;
   const l = await load(getLandlord(actor, id));
   const write = can(actor, "landlords.write");
+  const totalBilled = l.properties.reduce((s, p) => s + p.invoices.reduce((is, i) => is + i.amount, 0), 0);
+  const totalCollected = l.properties.reduce((s, p) => s + p.invoices.reduce((is, i) => is + i.amountPaid, 0), 0);
+
   return (
     <>
       <PageHeader
         title={l.companyName ?? l.contactName}
         description={l.email}
         crumbs={[{ label: "Landlords", href: `${base}/landlords` }, { label: l.contactName }]}
-        actions={write ? <ActionButton action={archiveLandlord} fields={{ id }} variant="destructive" size="lg" confirm={{ title: "Archive this landlord?", description: "Landlords who still own properties cannot be archived.", label: "Archive" }}>Archive</ActionButton> : undefined}
+        actions={
+          <>
+            <LinkButton variant="outline" href={`${base}/documents`}>Create Landlord Agreement</LinkButton>
+            {write && (
+              <ActionButton action={archiveLandlord} fields={{ id }} variant="destructive" size="lg" confirm={{ title: "Archive this landlord?", description: "Landlords who still own properties cannot be archived.", label: "Archive" }}>
+                Archive
+              </ActionButton>
+            )}
+          </>
+        }
       />
       <div className="grid gap-4">
-        <InvitationPanel actor={actor} userId={l.userId} />
-        <Panel title="Profile"><Facts items={[["Contact", l.contactName], ["Phone", l.phone], ["Address", [l.addressLine, l.city, l.postcode, l.country].filter(Boolean).join(", ")], ["Tax number", l.taxNumber]]} /></Panel>
-        <Panel title="Properties" flush>
-          {l.properties.length === 0 ? <EmptyState title="No properties" /> : (
-            <ul>{l.properties.map((p) => (
-              <li key={p.id} className="flex justify-between border-b border-border px-4 py-2.5 text-sm last:border-0">
-                <Link href={`${base}/properties/${p.id}`} className="font-medium text-primary hover:underline">{p.name}</Link>
-                <span className="tabular text-muted-foreground">{p.rooms.reduce((s, r) => s + r.beds.length, 0)} beds</span>
-              </li>
-            ))}</ul>
+        <AccessLinkPanel subjectType={AccessSubjectType.LANDLORD} subjectId={l.id} activeToken={l.accessTokens[0] ?? null} canManage={write} />
+
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Panel title="Profile & Contact">
+            <Facts
+              items={[
+                ["Contact", l.contactName],
+                ["Email", l.email],
+                ["Phone", l.phone],
+                ["Address", [l.addressLine, l.city, l.postcode, l.country].filter(Boolean).join(", ")],
+                ["Tax number", l.taxNumber],
+              ]}
+            />
+          </Panel>
+          <Panel title="Bank / Payment Details & Financial Summary">
+            <Facts
+              items={[
+                ["Bank name", l.bankName],
+                ["Account holder", l.bankAccountHolder],
+                ["IBAN / Account", l.bankIban],
+                ["BIC / Routing", l.bankBic],
+                ["Total billed (properties)", formatMoney(totalBilled)],
+                ["Total collected (properties)", formatMoney(totalCollected)],
+              ]}
+            />
+            {l.paymentNotes && <p className="mt-3 text-xs text-muted-foreground">{l.paymentNotes}</p>}
+          </Panel>
+        </div>
+
+        <Panel title="Assigned Properties" flush>
+          {l.properties.length === 0 ? (
+            <EmptyState title="No properties" />
+          ) : (
+            <ul>
+              {l.properties.map((p) => (
+                <li key={p.id} className="flex justify-between border-b border-border px-4 py-2.5 text-sm last:border-0">
+                  <Link href={`${base}/properties/${p.id}`} className="font-medium text-[#10102F] hover:text-brand hover:underline">{p.name}</Link>
+                  <span className="tabular text-muted-foreground">{p.rooms.length} rooms · {p.rooms.reduce((s, r) => s + r.beds.length, 0)} beds</span>
+                </li>
+              ))}
+            </ul>
           )}
         </Panel>
-        {l.documents.length > 0 && <Panel title="Documents"><ul className="space-y-1 text-sm">{l.documents.map((d) => <li key={d.id}><a href={`/api/documents/${d.id}/download`} className="text-brand hover:underline">{d.title}</a></li>)}</ul></Panel>}
-        {write && <Panel title="Edit" className="max-w-3xl"><ActionForm action={updateLandlord} submit="Save changes" className="sm:grid-cols-2"><input type="hidden" name="id" value={id} /><LandlordFields values={l} lockEmail /></ActionForm></Panel>}
+
+        <Panel title="Landlord Agreements" flush>
+          {l.contracts.length === 0 ? (
+            <EmptyState title="No landlord agreements yet" />
+          ) : (
+            <ul>
+              {l.contracts.map((c) => (
+                <li key={c.id} className="flex items-center justify-between border-b border-border px-4 py-2.5 text-sm last:border-0">
+                  <Link href={`${base}/contracts/${c.id}`} className="font-medium text-[#10102F] hover:text-brand hover:underline">
+                    {c.title} {c.reference ? `(${c.reference})` : ""}
+                  </Link>
+                  <StatusBadge status={c.status} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </Panel>
+
+        {l.documents.length > 0 && (
+          <Panel title="Documents">
+            <ul className="space-y-1 text-sm">
+              {l.documents.map((d) => (
+                <li key={d.id}><a href={`/api/documents/${d.id}/download`} className="text-brand hover:underline">{d.title}</a></li>
+              ))}
+            </ul>
+          </Panel>
+        )}
+
+        {write && (
+          <Panel title="Edit Landlord" className="max-w-3xl">
+            <ActionForm action={updateLandlord} submit="Save changes" className="sm:grid-cols-2">
+              <input type="hidden" name="id" value={id} />
+              <LandlordFields values={l} />
+            </ActionForm>
+          </Panel>
+        )}
       </div>
     </>
   );

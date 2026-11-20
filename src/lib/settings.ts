@@ -2,18 +2,54 @@ import "server-only";
 import { db } from "@/lib/database/client";
 import { setDisplayTimeZone } from "@/lib/format";
 
+export type ApplicationFieldConfig = {
+  key: string;
+  label: string;
+  enabled: boolean;
+  required: boolean;
+  type: "text" | "email" | "tel" | "date" | "number" | "textarea" | "select" | "file";
+};
+
+export const DEFAULT_APPLICATION_FIELDS: ApplicationFieldConfig[] = [
+  { key: "name", label: "Full name", enabled: true, required: true, type: "text" },
+  { key: "dateOfBirth", label: "Date of birth", enabled: true, required: true, type: "date" },
+  { key: "email", label: "Email", enabled: true, required: true, type: "email" },
+  { key: "phone", label: "Phone number", enabled: true, required: true, type: "tel" },
+  { key: "nationality", label: "Nationality", enabled: true, required: true, type: "text" },
+  { key: "institution", label: "University / college", enabled: true, required: true, type: "text" },
+  { key: "courseOfStudy", label: "Course", enabled: true, required: true, type: "text" },
+  { key: "studentNumber", label: "Student ID", enabled: true, required: false, type: "text" },
+  { key: "addressLine", label: "Current address", enabled: true, required: true, type: "text" },
+  { key: "emergencyName", label: "Emergency contact name", enabled: true, required: true, type: "text" },
+  { key: "emergencyPhone", label: "Emergency contact phone", enabled: true, required: true, type: "tel" },
+  { key: "propertyId", label: "Preferred accommodation", enabled: true, required: false, type: "select" },
+  { key: "preferredLocation", label: "Preferred location", enabled: true, required: false, type: "text" },
+  { key: "budget", label: "Monthly budget", enabled: true, required: false, type: "number" },
+  { key: "moveInDate", label: "Move-in date", enabled: true, required: true, type: "date" },
+  { key: "expectedDuration", label: "Expected duration", enabled: true, required: true, type: "text" },
+  { key: "preferredRoom", label: "Room preference", enabled: true, required: false, type: "select" },
+  { key: "documents", label: "Required document upload (ID / Enrolment)", enabled: true, required: false, type: "file" },
+  { key: "message", label: "Additional notes", enabled: true, required: false, type: "textarea" },
+];
+
 export const SETTING_DEFAULTS = {
-  organizationName: "Student Accommodation",
+  organizationName: "Find Me Accommodation",
+  companyAddress: "Find Me Accommodation HQ",
+  companyEmail: "hello@findmeaccommodation.com",
   currency: "EUR",
   timeZone: "Europe/Berlin",
   rentDueDay: 1,
   invoiceLeadDays: 7,
   contractExpiryDays: 14,
   invitationExpiryDays: 7,
+  accessLinkExpiryDays: 90,
   reminderDays: [1, 7, 14] as number[],
   cleaningChecklist: ["Floor cleaned", "Bathroom cleaned", "Dust removed", "Windows cleaned", "Bins emptied", "Furniture checked"] as string[],
   agreementTerms:
-    "PLACEHOLDER TERMS. This text must be replaced with reviewed legal terms before use.\n\n1. The Student rents the bed described above for the stated period.\n2. Rent is payable monthly in advance by the due date on each invoice.\n3. The Student shall keep the room in good condition and report defects promptly.",
+    "FIND ME ACCOMMODATION – STANDARD STUDENT ACCOMMODATION AGREEMENT\n\n1. The Student rents the allocated room/bed at the stated property for the agreed term.\n2. Rent is payable monthly in advance by the due date shown on the schedule.\n3. The Student is responsible for keeping their accommodation clean according to assigned cleaning schedules and reporting maintenance issues promptly.\n4. Security deposit is held against damages, unpaid rent, or unverified checkout cleaning.",
+  landlordAgreementTerms:
+    "FIND ME ACCOMMODATION – LANDLORD MANAGEMENT AGREEMENT\n\n1. Find Me Accommodation acts as the appointed accommodation management agency for the listed properties.\n2. Agency collects student rent, manages room allocation, maintenance, and cleaning oversight.\n3. Landlord receives transparent occupancy, maintenance, and financial summaries via their secure portal link.",
+  applicationFields: DEFAULT_APPLICATION_FIELDS,
 };
 
 export type Settings = typeof SETTING_DEFAULTS;

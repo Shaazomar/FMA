@@ -87,8 +87,8 @@ describe("admin access code", () => {
   });
 
   it("does not apply to other roles", async () => {
-    const staff = await makeActor("STAFF");
-    const { token } = await issueSession(staff.userId, "standard");
+    const manager = await makeActor("MANAGER");
+    const { token } = await issueSession(manager.userId, "standard");
     expect((await resolveSession(token)).kind).toBe("active");
   });
 

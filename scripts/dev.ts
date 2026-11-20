@@ -50,7 +50,8 @@ async function main() {
     process.exit(1);
   }
   const database = await prepareDatabase();
-  const next = spawn("node_modules/.bin/next", ["dev", ...process.argv.slice(2)], { stdio: "inherit" });
+  const nextBin = path.resolve("node_modules/next/dist/bin/next");
+  const next = spawn(process.execPath, [nextBin, "dev", ...process.argv.slice(2)], { stdio: "inherit" });
   next.once("exit", (code) => {
     void Promise.resolve(database?.stop()).finally(() => process.exit(code ?? 0));
   });

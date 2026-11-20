@@ -11,7 +11,7 @@ export default async function NewStudentPage({ params }: { params: Promise<{ are
   const { base } = await backOffice(params);
   return (
     <>
-      <PageHeader title="Register student" description="They will get an email to set their password." crumbs={[{ label: "Students", href: `${base}/students` }, { label: "Register" }]} />
+      <PageHeader title="Register student" description="Creates the student record and generates a unique secure portal link." crumbs={[{ label: "Students", href: `${base}/students` }, { label: "Register" }]} />
       <Panel className="max-w-3xl">
         <ActionForm action={createStudent} submit="Register student" className="sm:grid-cols-2">
           <Field name="name" label="Full name" required />

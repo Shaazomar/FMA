@@ -18,10 +18,8 @@ export async function createUserWithRole(data: { name: string; email: string; ph
 
 export async function createUser(actor: Actor, input: { name: string; email: string; phone?: string; role: RoleName }) {
   assertCan(actor, "users.manage");
-  if (input.role === RoleName.LANDLORD) throw new DomainError("Create landlords from the Landlords page so their profile is set up.");
   const { user, invite } = await db.$transaction(async (tx) => {
     const created = await createUserWithRole(input, tx);
-    if (input.role === RoleName.STUDENT) await tx.student.create({ data: { userId: created.id } });
     const invite = await createInvitationRecord(tx, { userId: created.id, email: created.email, role: input.role, invitedById: actor.userId });
     return { user: created, invite };
   });
@@ -42,6 +40,7 @@ export async function listUsers(actor: Actor, params: ListParams) {
       include: {
         roles: { include: { role: true } },
         propertyAssignments: { include: { property: { select: { id: true, name: true } } } },
+        managerPermissions: { include: { permission: true } },
         invitation: { select: { id: true, status: true, expiresAt: true } },
       },
       orderBy: params.sort === "email" ? { email: params.dir } : params.sort === "name" ? { name: params.dir } : { createdAt: params.dir },
@@ -66,12 +65,8 @@ export async function setUserActive(actor: Actor, userId: string, isActive: bool
 export async function setUserRole(actor: Actor, userId: string, role: RoleName) {
   assertCan(actor, "users.manage");
   if (userId === actor.userId) throw new DomainError("You cannot change your own role.");
-  const user = await db.user.findUnique({ where: { id: userId }, include: { student: true, landlord: true } });
+  const user = await db.user.findUnique({ where: { id: userId } });
   if (!user) throw new NotFoundError();
-  if (role === RoleName.STUDENT || role === RoleName.LANDLORD) {
-    const linked = role === RoleName.STUDENT ? user.student : user.landlord;
-    if (!linked) throw new DomainError(`That user has no ${role.toLowerCase()} profile.`);
-  }
   const target = await db.role.findUniqueOrThrow({ where: { name: role } });
   await db.$transaction([
     db.userRole.deleteMany({ where: { userId } }),
@@ -89,13 +84,32 @@ export async function revokeSessions(actor: Actor, userId: string) {
   return count;
 }
 
-export async function setStaffProperties(actor: Actor, userId: string, propertyIds: string[]) {
+export async function setManagerProperties(actor: Actor, userId: string, propertyIds: string[]) {
   assertCan(actor, "users.manage");
   await db.$transaction([
     db.staffPropertyAssignment.deleteMany({ where: { userId } }),
     db.staffPropertyAssignment.createMany({ data: propertyIds.map((propertyId) => ({ userId, propertyId })) }),
   ]);
   await audit(actor, { action: "user.properties_assigned", entityType: "User", entityId: userId, metadata: { propertyIds } });
+}
+
+export async function setManagerPermissions(actor: Actor, userId: string, permissionIds: string[]) {
+  assertCan(actor, "roles.manage");
+  const managerRole = await db.role.findUniqueOrThrow({ where: { name: RoleName.MANAGER }, include: { permissions: true } });
+  const allPermissions = await db.permission.findMany();
+  const roleGranted = new Set(managerRole.permissions.map((rp) => rp.permissionId));
+  const selected = new Set(permissionIds);
+
+  // Store explicit overrides relative to the MANAGER role baseline (or clear overrides if identical)
+  const overrides = allPermissions
+    .filter((p) => selected.has(p.id) !== roleGranted.has(p.id))
+    .map((p) => ({ userId, permissionId: p.id, granted: selected.has(p.id) }));
+
+  await db.$transaction([
+    db.managerPermissions.deleteMany({ where: { userId } }),
+    ...(overrides.length ? [db.managerPermissions.createMany({ data: overrides })] : []),
+  ]);
+  await audit(actor, { action: "manager.permissions_changed", entityType: "User", entityId: userId, metadata: { count: permissionIds.length } });
 }
 
 export async function rolePermissionMatrix(actor: Actor) {
@@ -117,13 +131,6 @@ export async function setRolePermissions(actor: Actor, role: RoleName, permissio
   ]);
   await audit(actor, { action: "role.permissions_changed", entityType: "Role", entityId: target.id, metadata: { role, count: permissionIds.length } });
 }
-
-export const listCleaners = () =>
-  db.user.findMany({
-    where: { isActive: true, roles: { some: { role: { name: RoleName.CLEANER } } } },
-    select: { id: true, name: true },
-    orderBy: { name: "asc" },
-  });
 
 export async function listAuditLogs(actor: Actor, params: ListParams) {
   assertCan(actor, "audit.read");

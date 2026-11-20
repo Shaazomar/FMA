@@ -2,12 +2,12 @@ import "server-only";
 import { audit } from "@/lib/audit";
 import { db } from "@/lib/database/client";
 import { ConflictError, DomainError, NotFoundError } from "@/lib/errors";
-import { contains, type ListParams } from "@/lib/list";
+import { contains, enumFilter, type ListParams } from "@/lib/list";
 import { assertCan, can, type Actor } from "@/lib/permissions/actor";
 import { propertyScope } from "@/lib/permissions/scope";
 import { getSettings } from "@/lib/settings";
 import { todayIn } from "@/lib/format";
-import { BedStatus, RoleName, type PropertyType, type RoomType } from "@/generated/prisma/enums";
+import { BedStatus, RoleName, RoomStatus, type PropertyType, type RoomType } from "@/generated/prisma/enums";
 import type { Prisma } from "@/generated/prisma/client";
 
 const LIVE = ["RESERVED", "ACTIVE"] as const;
@@ -24,14 +24,14 @@ export type PropertyInput = {
   latitude?: number;
   longitude?: number;
   description?: string;
+  rentDetails?: string;
+  depositAmount?: number;
   amenities: string[];
   isListed: boolean;
 };
 
-export type RoomInput = { roomNumber: string; type: RoomType; capacity: number; monthlyRent: number; amenities: string[] };
+export type RoomInput = { roomNumber: string; type: RoomType; capacity: number; monthlyRent: number; status?: RoomStatus; amenities: string[] };
 
-// Beds held on a date. Availability is always derived from allocations, so
-// there is no counter that can drift.
 const roomInclude = (on: Date) =>
   ({
     beds: {
@@ -39,13 +39,13 @@ const roomInclude = (on: Date) =>
       include: {
         allocations: {
           where: { status: { in: [...LIVE] }, startDate: { lte: on }, endDate: { gt: on } },
-          select: { id: true, status: true },
+          select: { id: true, status: true, student: { select: { id: true, name: true } } },
         },
       },
     },
   }) satisfies Prisma.RoomInclude;
 
-type RoomWithBeds = { beds: { status: BedStatus; allocations: unknown[] }[] };
+type RoomWithBeds = { status?: RoomStatus; beds: { status: BedStatus; allocations: unknown[] }[] };
 
 export function roomStats(rooms: RoomWithBeds[]) {
   const beds = rooms.flatMap((r) => r.beds);
@@ -58,6 +58,17 @@ export function roomStats(rooms: RoomWithBeds[]) {
     available: inService.length - occupied,
     occupancy: inService.length ? Math.round((occupied / inService.length) * 100) : 0,
   };
+}
+
+export function effectiveRoomStatus(room: { status: RoomStatus; beds: { status: BedStatus; allocations: { status: string }[] }[] }): RoomStatus {
+  if (room.status === RoomStatus.MAINTENANCE || room.status === RoomStatus.UNAVAILABLE) return room.status;
+  const inService = room.beds.filter((b) => b.status === BedStatus.IN_SERVICE);
+  if (inService.length === 0) return RoomStatus.UNAVAILABLE;
+  const activeCount = inService.filter((b) => b.allocations.some((a) => a.status === "ACTIVE")).length;
+  const reservedCount = inService.filter((b) => b.allocations.some((a) => a.status === "RESERVED")).length;
+  if (activeCount >= inService.length) return RoomStatus.OCCUPIED;
+  if (activeCount + reservedCount >= inService.length) return RoomStatus.RESERVED;
+  return RoomStatus.AVAILABLE;
 }
 
 export const rentRange = (rooms: { monthlyRent: number }[]) => {
@@ -128,11 +139,21 @@ export async function createProperty(actor: Actor, input: PropertyInput) {
   if (!(await db.landlord.findFirst({ where: { id: input.landlordId, archivedAt: null } }))) {
     throw new DomainError("Choose a landlord.", { landlordId: "Choose a landlord." });
   }
+  const existing = await db.property.findFirst({
+    where: {
+      archivedAt: null,
+      name: { equals: input.name.trim(), mode: "insensitive" },
+      postcode: { equals: input.postcode.trim(), mode: "insensitive" },
+    },
+  });
+  if (existing) {
+    throw new ConflictError("A property with that name and postcode already exists.");
+  }
   const property = await db.property.create({
     data: {
       ...input,
-      // A staff member who creates a property needs to be able to manage it.
-      staff: actor.role === RoleName.STAFF ? { create: { userId: actor.userId } } : undefined,
+      depositAmount: input.depositAmount ?? 0,
+      staff: actor.role === RoleName.MANAGER ? { create: { userId: actor.userId } } : undefined,
     },
   });
   await audit(actor, { action: "property.created", entityType: "Property", entityId: property.id });
@@ -179,16 +200,18 @@ export async function removePropertyImage(actor: Actor, imageId: string) {
   await db.propertyImage.delete({ where: { id: imageId } });
 }
 
-// ------------------------------------------------------------------ Rooms
+// ------------------------------------------------------------------ Rooms & Beds
 
 export async function listRooms(actor: Actor, params: ListParams) {
   assertCan(actor, "properties.read");
   const on = await today();
   const propertyId = params.filter("property");
+  const status = enumFilter(params.filter("status"), RoomStatus);
   const where: Prisma.RoomWhereInput = {
     archivedAt: null,
     property: { ...propertyScope(actor), archivedAt: null },
     ...(propertyId ? { propertyId } : {}),
+    ...(status ? { status } : {}),
     ...(params.q ? { OR: [{ roomNumber: contains(params.q) }, { property: { name: contains(params.q) } }] } : {}),
   };
   const [rows, total] = await Promise.all([
@@ -201,7 +224,10 @@ export async function listRooms(actor: Actor, params: ListParams) {
     }),
     db.room.count({ where }),
   ]);
-  return { rows: rows.map((r) => ({ ...r, stats: roomStats([r]) })), total };
+  return {
+    rows: rows.map((r) => ({ ...r, stats: roomStats([r]), effectiveStatus: effectiveRoomStatus(r) })),
+    total,
+  };
 }
 
 export async function roomOptions(actor: Actor, propertyId?: string) {
@@ -221,6 +247,7 @@ export async function createRoom(actor: Actor, propertyId: string, input: RoomIn
   const room = await db.room.create({
     data: {
       ...input,
+      status: input.status ?? RoomStatus.AVAILABLE,
       propertyId,
       beds: { create: Array.from({ length: input.capacity }, (_, i) => ({ label: `Bed ${i + 1}` })) },
     },
@@ -235,7 +262,6 @@ async function assertRoomAccess(actor: Actor, id: string) {
   return room;
 }
 
-// Capacity and bed rows are changed together, so capacity always equals bed count.
 export async function updateRoom(actor: Actor, id: string, input: RoomInput) {
   assertCan(actor, "properties.write");
   const room = await assertRoomAccess(actor, id);
@@ -261,11 +287,18 @@ export async function updateRoom(actor: Actor, id: string, input: RoomInput) {
   await audit(actor, { action: "room.updated", entityType: "Room", entityId: id });
 }
 
+export async function setRoomStatus(actor: Actor, id: string, status: RoomStatus) {
+  assertCan(actor, "properties.write");
+  await assertRoomAccess(actor, id);
+  await db.room.update({ where: { id }, data: { status } });
+  await audit(actor, { action: "room.status_changed", entityType: "Room", entityId: id, metadata: { status } });
+}
+
 export async function archiveRoom(actor: Actor, id: string) {
   assertCan(actor, "properties.write");
   await assertRoomAccess(actor, id);
   if ((await liveAllocationCount({ roomId: id })) > 0) throw new ConflictError("This room still has live allocations.");
-  await db.room.update({ where: { id }, data: { archivedAt: new Date() } });
+  await db.room.update({ where: { id }, data: { archivedAt: new Date(), status: RoomStatus.UNAVAILABLE } });
   await audit(actor, { action: "room.archived", entityType: "Room", entityId: id });
 }
 
@@ -280,66 +313,40 @@ export async function setBedStatus(actor: Actor, bedId: string, status: BedStatu
   await audit(actor, { action: "bed.status_changed", entityType: "Bed", entityId: bedId, metadata: { status } });
 }
 
-// Beds free for the whole period, for the allocation form.
+export async function syncRoomStatusFromAllocations(roomId: string, tx: Prisma.TransactionClient = db) {
+  const room = await tx.room.findUnique({
+    where: { id: roomId },
+    include: { beds: { include: { allocations: { where: { status: { in: [...LIVE] } }, select: { status: true } } } } },
+  });
+  if (!room || room.status === RoomStatus.MAINTENANCE || room.status === RoomStatus.UNAVAILABLE) return;
+  const next = effectiveRoomStatus(room);
+  if (room.status !== next) await tx.room.update({ where: { id: roomId }, data: { status: next } });
+}
+
 export async function availableBeds(actor: Actor, filter: { propertyId?: string; start: Date; end: Date }) {
   assertCan(actor, "allocations.write");
   return db.bed.findMany({
     where: {
       status: BedStatus.IN_SERVICE,
-      room: { archivedAt: null, property: { ...propertyScope(actor), archivedAt: null }, ...(filter.propertyId ? { propertyId: filter.propertyId } : {}) },
+      room: {
+        archivedAt: null,
+        status: { notIn: [RoomStatus.MAINTENANCE, RoomStatus.UNAVAILABLE] },
+        property: { ...propertyScope(actor), archivedAt: null },
+        ...(filter.propertyId ? { propertyId: filter.propertyId } : {}),
+      },
       allocations: { none: { status: { in: [...LIVE] }, startDate: { lt: filter.end }, endDate: { gt: filter.start } } },
     },
-    include: { room: { select: { roomNumber: true, type: true, monthlyRent: true, property: { select: { name: true } } } } },
+    include: { room: { select: { roomNumber: true, type: true, monthlyRent: true, property: { select: { name: true, depositAmount: true } } } } },
     orderBy: [{ room: { property: { name: "asc" } } }, { room: { roomNumber: "asc" } }, { label: "asc" }],
   });
-}
-
-// ------------------------------------------------------------------ Student browse
-
-export async function browseAccommodation(actor: Actor, params: ListParams) {
-  assertCan(actor, "accommodation.browse");
-  const on = await today();
-  const where: Prisma.PropertyWhereInput = {
-    isListed: true,
-    archivedAt: null,
-    ...(params.q ? { OR: [{ name: contains(params.q) }, { city: contains(params.q) }] } : {}),
-  };
-  const [rows, total] = await Promise.all([
-    db.property.findMany({
-      where,
-      include: { images: { orderBy: { position: "asc" }, take: 1 }, rooms: { where: { archivedAt: null }, include: roomInclude(on) } },
-      orderBy: { name: "asc" },
-      skip: params.skip,
-      take: params.pageSize,
-    }),
-    db.property.count({ where }),
-  ]);
-  return {
-    rows: rows.map(({ rooms, ...p }) => ({ ...p, stats: roomStats(rooms), rent: rentRange(rooms) })),
-    total,
-  };
-}
-
-export async function getListedProperty(actor: Actor, id: string) {
-  assertCan(actor, "accommodation.browse");
-  const on = await today();
-  const property = await db.property.findFirst({
-    where: { id, isListed: true, archivedAt: null },
-    include: { images: { orderBy: { position: "asc" } }, rooms: { where: { archivedAt: null }, orderBy: { roomNumber: "asc" }, include: roomInclude(on) } },
-  });
-  if (!property) throw new NotFoundError();
-  // Rooms are reduced to public facts: allocation rows name students.
-  const { rooms, ...rest } = property;
-  return {
-    ...rest,
-    stats: roomStats(rooms),
-    rent: rentRange(rooms),
-    rooms: rooms.map((r) => ({ id: r.id, roomNumber: r.roomNumber, type: r.type, monthlyRent: r.monthlyRent, amenities: r.amenities, available: roomStats([r]).available })),
-  };
 }
 
 export const canManageProperties = (actor: Actor) => can(actor, "properties.write");
 
 export async function listedPropertyOptions() {
-  return db.property.findMany({ where: { isListed: true, archivedAt: null }, select: { id: true, name: true, city: true }, orderBy: { name: "asc" } });
+  return db.property.findMany({
+    where: { isListed: true, archivedAt: null },
+    select: { id: true, name: true, city: true },
+    orderBy: { name: "asc" },
+  });
 }

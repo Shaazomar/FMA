@@ -1,10 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-const PROTECTED = /^\/(admin|staff|landlord|student|cleaner|sandbox|bo|account)(\/|$)/;
+const PROTECTED = /^\/(admin|manager|sandbox|bo|account)(\/|$)/;
 const SESSION_COOKIE = "sams_session";
 
-// Sets the per-request CSP and sends visitors with no session to login. This is
-// only a convenience: real authorization runs on the server for every request.
+// Sets the per-request CSP and sends visitors with no session to login for
+// back-office routes. Unique student/landlord token portals (/student/[token],
+// /landlord/[token]) and public /apply validate tokens/inputs server-side.
 export function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
   if (PROTECTED.test(pathname) && !request.cookies.has(SESSION_COOKIE)) {
@@ -44,7 +45,7 @@ export function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     {
-      source: "/((?!api|_next/static|_next/image|favicon.ico).*)",
+      source: "/((?!api|_next/static|_next/image|favicon.ico|.*\\.svg$|.*\\.png$).*)",
       missing: [
         { type: "header", key: "next-router-prefetch" },
         { type: "header", key: "purpose", value: "prefetch" },

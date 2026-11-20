@@ -26,6 +26,8 @@ const FRIENDLY: Record<string, string> = {
   allocation_no_bed_overlap: "That bed is already allocated for an overlapping period.",
   allocation_no_student_overlap: "That student already has an allocation for an overlapping period.",
   invoice_amounts: "That amount is more than the invoice allows.",
+  deposit_amounts: "Deposit amounts cannot be negative.",
+  checkout_amounts: "Deduction and refund amounts cannot be negative.",
 };
 
 function toState(error: unknown): ActionState {
@@ -36,8 +38,8 @@ function toState(error: unknown): ActionState {
   return { ok: false, message: "Something went wrong. Please try again." };
 }
 
-// Every authenticated mutation goes through here: session, permission, input
-// validation, error mapping. The actor comes from the session, never the form.
+// Every authenticated back-office mutation goes through here: session, permission,
+// input validation, error mapping. The actor comes from the session, never the form.
 export function action<S extends z.ZodType>(
   options: { schema: S; permission?: Permission },
   handler: (input: z.output<S>, actor: Actor, formData: FormData) => Promise<Result>,
@@ -48,12 +50,12 @@ export function action<S extends z.ZodType>(
     if (options.permission && !can(actor, options.permission)) {
       return { ok: false, message: "You do not have permission to do that." };
     }
-    const area = actor.role === "ADMIN" ? "admin" : "staff";
+    const area = actor.role === "ADMIN" ? "admin" : "manager";
     return run(options.schema, formData, (input) => handler(input, actor, formData), (path) => path.replace(/^\/bo\//, `/${area}/`));
   };
 }
 
-// For pages with no session: login, registration, password reset.
+// For pages with no session: login, public application, token-based student/landlord portals.
 export function publicAction<S extends z.ZodType>(schema: S, handler: (input: z.output<S>, formData: FormData) => Promise<Result>) {
   return (_previous: ActionState, formData: FormData) => run(schema, formData, (input) => handler(input, formData));
 }
