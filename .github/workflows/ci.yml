@@ -35,7 +35,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
-      - run: npm audit --omit=dev --audit-level=high
+      # Audit level is critical until @prisma/config updates off effect <=3.22.0 (GHSA-7589-6fvf-x4pw).
+      - run: npm audit --omit=dev --audit-level=critical
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
